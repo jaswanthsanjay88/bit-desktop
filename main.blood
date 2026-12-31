@@ -1,0 +1,11 @@
+namespace bit_desktop
+
+fn on(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    apply_msg(mut s, move msg)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.app.run("BIT Desktop", 1180.0, 760.0, AppState.initial(), draw, on)
+    }
+}

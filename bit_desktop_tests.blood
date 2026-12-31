@@ -1,0 +1,53 @@
+namespace bit_desktop
+
+test "defaults to offline mode and chat tab" {
+    let s = AppState.initial()
+    assert s.active_tab == .Chat
+    assert s.mode == .Offline
+    assert s.approval == .Default
+    assert s.threads.len() == 1
+    assert s.active_thread == 0
+}
+
+test "cycles runtime and approval modes" {
+    let s = AppState.initial()
+    apply_msg(mut s, Msg.CycleMode)
+    assert s.mode == .Hybrid
+    apply_msg(mut s, Msg.CycleMode)
+    assert s.mode == .Cloud
+    apply_msg(mut s, Msg.CycleMode)
+    assert s.mode == .Offline
+
+    apply_msg(mut s, Msg.CycleApproval)
+    assert s.approval == .Auto
+    apply_msg(mut s, Msg.CycleApproval)
+    assert s.approval == .Turbo
+    apply_msg(mut s, Msg.CycleApproval)
+    assert s.approval == .RequestReview
+    apply_msg(mut s, Msg.CycleApproval)
+    assert s.approval == .Default
+}
+
+test "sends draft message and detects /goal" {
+    let s = AppState.initial()
+    apply_msg(mut s, Msg.NewThread)
+    assert s.threads.len() == 2
+    assert s.active_thread == 1
+
+    apply_msg(mut s, Msg.SetDraft { text: "/goal Inspect modules" })
+    apply_msg(mut s, Msg.SendDraft)
+    assert s.draft == ""
+    assert s.threads[1].messages.len() == 2
+    assert s.threads[1].messages[0].is_goal
+    assert s.threads[1].title == "/goal Inspect modules"
+}
+
+test "switches navigation and model tabs" {
+    let s = AppState.initial()
+    apply_msg(mut s, Msg.SelectTab { tab: .Models })
+    assert s.active_tab == .Models
+    apply_msg(mut s, Msg.SelectModelTab { tab: .Providers })
+    assert s.model_tab == .Providers
+    apply_msg(mut s, Msg.SelectTab { tab: .Settings })
+    assert s.active_tab == .Settings
+}

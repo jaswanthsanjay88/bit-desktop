@@ -1,0 +1,263 @@
+namespace bit_desktop
+
+@derive(Copy, Eq)
+pub enum NavTab {
+    Chat
+    Models
+    Workspace
+    Memory
+    Settings
+}
+
+@derive(Copy, Eq)
+pub enum AppMode {
+    Offline
+    Hybrid
+    Cloud
+}
+
+@derive(Copy, Eq)
+pub enum ApprovalMode {
+    RequestReview
+    Default
+    Auto
+    Turbo
+}
+
+@derive(Copy, Eq)
+pub enum ModelTab {
+    Browse
+    Installed
+    Providers
+}
+
+@derive(Copy, Eq)
+pub enum MsgRole {
+    User
+    Assistant
+    System
+}
+
+pub struct ChatMessage {
+    pub role: MsgRole
+    pub text: str
+    pub is_goal: bool
+}
+
+pub struct ChatThread {
+    pub id: u64
+    pub title: str
+    pub messages: Vec<ChatMessage>
+}
+
+@derive(Eq)
+pub enum Msg {
+    SelectTab { tab: NavTab }
+    SelectModelTab { tab: ModelTab }
+    CycleMode
+    CycleApproval
+    NewThread
+    SelectThread { index: u64 }
+    SetDraft { text: str }
+    SendDraft
+    UseQuickPrompt { text: str }
+    ClearDraft
+}
+
+pub struct AppState {
+    pub active_tab: NavTab
+    pub model_tab: ModelTab
+    pub mode: AppMode
+    pub approval: ApprovalMode
+    pub threads: Vec<ChatThread>
+    pub active_thread: u64
+    pub next_thread_id: u64
+    pub draft: str
+    pub model_name: str
+    pub status_line: str
+}
+
+pub fn nav_label(tab: NavTab) -> str {
+    match tab {
+        .Chat => "Chat"
+        .Models => "Models"
+        .Workspace => "Workspace"
+        .Memory => "Memory"
+        .Settings => "Settings"
+    }
+}
+
+pub fn mode_label(mode: AppMode) -> str {
+    match mode {
+        .Offline => "Offline"
+        .Hybrid => "Hybrid"
+        .Cloud => "Cloud"
+    }
+}
+
+pub fn mode_description(mode: AppMode) -> str {
+    match mode {
+        .Offline => "0 bytes outbound. Local models, workspace, and memory only."
+        .Hybrid => "Local inference plus opt-in cloud routing and web tools."
+        .Cloud => "Cloud BYOK endpoints (OpenAI, Anthropic, Gemini, Ollama, custom)."
+    }
+}
+
+pub fn next_mode(mode: AppMode) -> AppMode {
+    match mode {
+        .Offline => .Hybrid
+        .Hybrid => .Cloud
+        .Cloud => .Offline
+    }
+}
+
+pub fn approval_label(approval: ApprovalMode) -> str {
+    match approval {
+        .RequestReview => "Request Review"
+        .Default => "Default"
+        .Auto => "Auto"
+        .Turbo => "Turbo"
+    }
+}
+
+pub fn next_approval(approval: ApprovalMode) -> ApprovalMode {
+    match approval {
+        .RequestReview => .Default
+        .Default => .Auto
+        .Auto => .Turbo
+        .Turbo => .RequestReview
+    }
+}
+
+pub fn model_tab_label(tab: ModelTab) -> str {
+    match tab {
+        .Browse => "Browse"
+        .Installed => "Installed"
+        .Providers => "Providers"
+    }
+}
+
+pub fn is_goal_prompt(text: str) -> bool {
+    let t = text.trim()
+    t == "/goal" || t.starts_with("/goal ")
+}
+
+pub fn make_thread_title(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() {
+        return "New Chat"
+    }
+    if t.len() <= 28 {
+        return t.clone()
+    }
+    t[0..28].clone()
+}
+
+pub fn AppState.initial() -> AppState {
+    let first = ChatThread {
+        id: 1
+        title: "Welcome to BIT"
+        messages: [
+            ChatMessage {
+                role: .Assistant
+                text: "BIT Desktop is running natively via Blood + Direct3D 12. Mode defaults to Offline (0 bytes outbound). Connect a local GGUF engine or cloud BYOK provider in Models / Settings to start live inference."
+                is_goal: false
+            }
+        ]
+    }
+    AppState {
+        active_tab: .Chat
+        model_tab: .Browse
+        mode: .Offline
+        approval: .Default
+        threads: [first]
+        active_thread: 0
+        next_thread_id: 2
+        draft: ""
+        model_name: "No model loaded"
+        status_line: "Offline · 0 bytes outbound"
+    }
+}
+
+priv fn make_reply(state: AppState, prompt: str, is_goal: bool) -> str {
+    if is_goal {
+        "Goal queued (preview): \"${prompt}\"\nMode: ${mode_label(state.mode)} · Approval: ${approval_label(state.approval)}\nNo inference backend is attached yet. Wire llama.cpp / BitNet or a cloud provider to execute autonomous /goal plans."
+    } else if state.mode == .Offline {
+        "Offline mode is active (0 bytes outbound). Load a local GGUF / BitNet model in the Models tab to generate responses on-device."
+    } else {
+        "Mode is ${mode_label(state.mode)}, but no provider API key or local endpoint is configured yet. Open Models -> Providers to configure BYOK routing."
+    }
+}
+
+pub fn apply_msg(mut state: AppState, move msg: Msg) {
+    match move msg {
+        .SelectTab { tab } => {
+            state.active_tab = tab
+        }
+        .SelectModelTab { tab } => {
+            state.model_tab = tab
+        }
+        .CycleMode => {
+            state.mode = next_mode(state.mode)
+            state.status_line = "${mode_label(state.mode)} · ${approval_label(state.approval)}"
+        }
+        .CycleApproval => {
+            state.approval = next_approval(state.approval)
+            state.status_line = "${mode_label(state.mode)} · ${approval_label(state.approval)}"
+        }
+        .NewThread => {
+            let id = state.next_thread_id
+            state.next_thread_id = id + 1
+            state.threads.push(ChatThread {
+                id: id
+                title: "Chat $id"
+                messages: []
+            })
+            state.active_thread = state.threads.len() - 1
+            state.active_tab = .Chat
+            state.draft = ""
+        }
+        .SelectThread { index } => {
+            if index < state.threads.len() {
+                state.active_thread = index
+                state.active_tab = .Chat
+            }
+        }
+        .SetDraft { text } => {
+            state.draft = text
+        }
+        .UseQuickPrompt { text } => {
+            state.draft = text
+            state.active_tab = .Chat
+        }
+        .ClearDraft => {
+            state.draft = ""
+        }
+        .SendDraft => {
+            let trimmed = state.draft.trim().clone()
+            if trimmed.is_empty() {
+                return
+            }
+            let goal = is_goal_prompt(trimmed)
+            let reply = make_reply(state, trimmed, goal)
+            if state.active_thread < state.threads.len() {
+                let ix = state.active_thread
+                let was_empty = state.threads[ix].messages.is_empty()
+                if was_empty {
+                    state.threads[ix].title = make_thread_title(trimmed)
+                }
+                state.threads[ix].messages.push(ChatMessage {
+                    role: .User
+                    text: trimmed
+                    is_goal: goal
+                })
+                state.threads[ix].messages.push(ChatMessage {
+                    role: .Assistant
+                    text: reply
+                    is_goal: false
+                })
+            }
+            state.draft = ""
+        }
+    }
+}

@@ -1,0 +1,189 @@
+namespace bit_desktop
+
+// BIT Desktop design tokens ported from Android BitColors & DarkGlassTokens.
+
+pub fn bg_base() -> ui.Color { ui.Color.from_rgb(0x120F0E, 1.0) }
+pub fn bg_surface() -> ui.Color { ui.Color.from_rgb(0x181715, 1.0) }
+pub fn bg_surface_alt() -> ui.Color { ui.Color.from_rgb(0x211E1A, 1.0) }
+pub fn bg_scrim() -> ui.Color { ui.Color.from_rgb(0x0B0908, 1.0) }
+pub fn border_hairline() -> ui.Color { ui.Color.from_rgb(0x2A2520, 1.0) }
+pub fn border_active() -> ui.Color { ui.Color.from_rgb(0xE4A65A, 0.45) }
+
+pub fn text_primary() -> ui.Color { ui.Color.from_rgb(0xEDE9E2, 1.0) }
+pub fn text_secondary() -> ui.Color { ui.Color.from_rgb(0xB8B3A8, 1.0) }
+pub fn text_muted() -> ui.Color { ui.Color.from_rgb(0x8F8B81, 1.0) }
+pub fn text_tertiary() -> ui.Color { ui.Color.from_rgb(0x5E5A52, 1.0) }
+
+pub fn accent() -> ui.Color { ui.Color.from_rgb(0xE4A65A, 1.0) }
+pub fn accent_hover() -> ui.Color { ui.Color.from_rgb(0xEDB56F, 1.0) }
+pub fn accent_soft() -> ui.Color { ui.Color.from_rgb(0xE4A65A, 0.16) }
+pub fn on_accent() -> ui.Color { ui.Color.from_rgb(0x2B1A06, 1.0) }
+
+pub fn status_success() -> ui.Color { ui.Color.from_rgb(0x9BCF6B, 1.0) }
+pub fn status_success_soft() -> ui.Color { ui.Color.from_rgb(0x9BCF6B, 0.14) }
+pub fn status_error() -> ui.Color { ui.Color.from_rgb(0xF87171, 1.0) }
+pub fn status_info() -> ui.Color { ui.Color.from_rgb(0xB8AE9D, 1.0) }
+
+pub fn font_title() -> ui.Font { ui.Font.sized(18.0, 0) }
+pub fn font_heading() -> ui.Font { ui.Font.sized(15.0, 0) }
+pub fn font_body() -> ui.Font { ui.Font.sized(13.5, 0) }
+pub fn font_label() -> ui.Font { ui.Font.sized(12.0, 0) }
+pub fn font_caption() -> ui.Font { ui.Font.sized(11.0, 0) }
+pub fn font_mono() -> ui.Font { ui.Font.sized(12.5, 1) }
+
+pub fn st_root() -> ui.Style {
+    ui.Style.plain().with_bg(bg_base()).with_color(text_primary())
+}
+
+pub fn st_sidebar() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(bg_surface())
+        .with_border(1.0, border_hairline())
+        .with_pad_all(14.0)
+}
+
+pub fn st_topbar() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(bg_surface())
+        .with_border(1.0, border_hairline())
+        .with_pad_xy(20.0, 12.0)
+}
+
+pub fn st_card() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(bg_surface())
+        .with_border(1.0, border_hairline())
+        .with_radius(12.0)
+        .with_pad_all(16.0)
+}
+
+pub fn st_card_alt() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(bg_surface_alt())
+        .with_border(1.0, border_hairline())
+        .with_radius(12.0)
+        .with_pad_all(14.0)
+}
+
+pub fn st_user_bubble() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(bg_surface_alt())
+        .with_border(1.0, border_active())
+        .with_radius(12.0)
+        .with_pad_xy(14.0, 10.0)
+}
+
+pub fn st_assistant_bubble() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(bg_surface())
+        .with_border(1.0, border_hairline())
+        .with_radius(12.0)
+        .with_pad_xy(14.0, 10.0)
+}
+
+pub fn st_primary_btn() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(accent())
+        .with_hover_bg(accent_hover())
+        .with_pressed_bg(accent())
+        .with_color(on_accent())
+        .with_font(font_label())
+        .with_radius(10.0)
+        .with_pad_xy(14.0, 8.0)
+}
+
+pub fn st_nav_btn(active: bool) -> ui.Style {
+    if active {
+        ui.Style.plain()
+            .with_bg(accent_soft())
+            .with_hover_bg(accent_soft())
+            .with_border(1.0, border_active())
+            .with_color(accent())
+            .with_font(font_body())
+            .with_radius(8.0)
+            .with_pad_xy(12.0, 8.0)
+    } else {
+        ui.Style.plain()
+            .with_bg(bg_surface())
+            .with_hover_bg(bg_surface_alt())
+            .with_color(text_secondary())
+            .with_font(font_body())
+            .with_radius(8.0)
+            .with_pad_xy(12.0, 8.0)
+    }
+}
+
+pub fn st_pill(active: bool) -> ui.Style {
+    if active {
+        ui.Style.plain()
+            .with_bg(accent_soft())
+            .with_hover_bg(accent_soft())
+            .with_border(1.0, border_active())
+            .with_color(accent())
+            .with_font(font_caption())
+            .with_radius(10.0)
+            .with_pad_xy(10.0, 5.0)
+    } else {
+        ui.Style.plain()
+            .with_bg(bg_surface_alt())
+            .with_hover_bg(border_hairline())
+            .with_border(1.0, border_hairline())
+            .with_color(text_secondary())
+            .with_font(font_caption())
+            .with_radius(10.0)
+            .with_pad_xy(10.0, 5.0)
+    }
+}
+
+pub fn st_offline_pill() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(status_success_soft())
+        .with_hover_bg(status_success_soft())
+        .with_border(1.0, status_success())
+        .with_color(status_success())
+        .with_font(font_caption())
+        .with_radius(10.0)
+        .with_pad_xy(10.0, 5.0)
+}
+
+pub fn st_text_title() -> ui.Style {
+    ui.Style.plain().with_color(text_primary()).with_font(font_title())
+}
+
+pub fn st_text_heading() -> ui.Style {
+    ui.Style.plain().with_color(text_primary()).with_font(font_heading())
+}
+
+pub fn st_text_body() -> ui.Style {
+    ui.Style.plain().with_color(text_primary()).with_font(font_body())
+}
+
+pub fn st_text_secondary() -> ui.Style {
+    ui.Style.plain().with_color(text_secondary()).with_font(font_body())
+}
+
+pub fn st_text_muted() -> ui.Style {
+    ui.Style.plain().with_color(text_muted()).with_font(font_label())
+}
+
+pub fn st_text_caption() -> ui.Style {
+    ui.Style.plain().with_color(text_tertiary()).with_font(font_caption())
+}
+
+pub fn st_text_accent() -> ui.Style {
+    ui.Style.plain().with_color(accent()).with_font(font_label())
+}
+
+pub fn st_text_mono() -> ui.Style {
+    ui.Style.plain().with_color(text_secondary()).with_font(font_mono())
+}
+
+pub fn st_input() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(bg_surface_alt())
+        .with_border(1.0, border_hairline())
+        .with_color(text_primary())
+        .with_font(font_body())
+        .with_radius(10.0)
+        .with_pad_xy(12.0, 8.0)
+}
