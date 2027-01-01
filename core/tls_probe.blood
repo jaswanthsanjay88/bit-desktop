@@ -1,0 +1,34 @@
+namespace bit_core
+
+priv fn probe_once(url: str) -> str needs { http.Client } {
+    let req = http.ClientRequest.get(url)
+    let res = try {
+        let resp = http.Client.execute(req)?
+        "ACCEPTED status=${resp.status}"
+    } catch {
+        err => "REJECTED err=${std.text.show(err)}"
+    }
+    res
+}
+
+pub fn run_tls_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: bit_core --tls-probe <url> [ca_pem_path]\n")?
+        return 2u8
+    }
+    let url = args[1].clone()
+    let cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: true }
+    let out = if args.len() >= 3 {
+        let ca_bytes = std.sys.Fs.read(args[2])?
+        provide { std.sys.TlsRoots.Test, tls.Unaudited, http.DnsLookup, http.ClientFetch(cfg) } {
+            std.sys.TlsRoots.Test.set_pem(ca_bytes.view_of())
+            probe_once(url)
+        }
+    } else {
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(cfg) } {
+            probe_once(url)
+        }
+    }
+    std.sys.Stdio.write_out("$out\n")?
+    0u8
+}

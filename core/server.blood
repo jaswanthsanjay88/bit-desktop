@@ -3,73 +3,214 @@ namespace bit_core
 pub const ROUTE_HEALTH: u32 = 1u32
 pub const ROUTE_STREAM: u32 = 2u32
 pub const ROUTE_SHUTDOWN: u32 = 3u32
+pub const ROUTE_CONFIG_GET: u32 = 4u32
+pub const ROUTE_CONFIG_POST: u32 = 5u32
+pub const ROUTE_SESSIONS: u32 = 6u32
+pub const ROUTE_CHAT: u32 = 7u32
+pub const ROUTE_CANCEL: u32 = 8u32
 
-@derive(Copy)
-pub struct StreamSlot {
+@derive(Copy, Eq)
+pub enum FlightKind {
+    Fake
+    Live
+}
+
+pub struct FlightSlot {
     pub id: u64
+    pub kind: FlightKind
     pub idx: u64
     pub last_ms: u64
+    pub queue: Vec<str>
+    pub closed: bool
 }
 
-pub struct StreamTable {
+pub struct CoreState {
     pub next_id: u64
     pub now_ms: u64
-    pub slots: Vec<StreamSlot>
+    pub slots: Vec<FlightSlot>
+    pub provider: ProviderConfig
+    pub store: SessionStore
+    pub active_cancel: Option<std.tasks.CancelSource>
+    pub active_msg_id: str
 }
 
-pub fn StreamTable.new() -> StreamTable {
-    StreamTable {
+pub fn CoreState.new(data_path: str) -> CoreState needs { std.sys.Fs } {
+    CoreState {
         next_id: 1u64
         now_ms: 0u64
         slots: []
+        provider: ProviderConfig.empty()
+        store: SessionStore.load(data_path)
+        active_cancel: .None
+        active_msg_id: ""
     }
 }
 
-pub fn StreamTable.open(mut t: StreamTable) -> u64 {
-    let id = t.next_id
-    t.next_id = id + 1u64
-    t.slots.push(StreamSlot { id: id, idx: 0u64, last_ms: 0u64 })
+pub fn CoreState.open_flight(mut st: CoreState, kind: FlightKind) -> u64 {
+    let id = st.next_id
+    st.next_id = id + 1u64
+    st.slots.push(FlightSlot {
+        id: id
+        kind: kind
+        idx: 0u64
+        last_ms: 0u64
+        queue: []
+        closed: false
+    })
     id
 }
 
-pub fn StreamTable.has_due(mut t: StreamTable, now_ms: u64) -> bool {
-    t.now_ms = now_ms
-    for i in 0..t.slots.len() {
-        let s = t.slots[i]
-        if s.idx == 0u64 || now_ms >= s.last_ms + TOKEN_INTERVAL_MS {
+pub fn CoreState.push_frame(mut st: CoreState, id: u64, frame: str, close: bool) {
+    for i in 0..st.slots.len() {
+        if st.slots[i].id == id {
+            st.slots[i].queue.push(frame.clone())
+            if close {
+                st.slots[i].closed = true
+            }
+            return
+        }
+    }
+}
+
+pub fn CoreState.has_due(mut st: CoreState, now_ms: u64) -> bool {
+    st.now_ms = now_ms
+    for i in 0..st.slots.len() {
+        let s = st.slots[i]
+        if s.kind == .Live {
+            if !s.queue.is_empty() || s.closed {
+                return true
+            }
+        } else if s.idx == 0u64 || now_ms >= s.last_ms + TOKEN_INTERVAL_MS {
             return true
         }
     }
     false
 }
 
-pub fn StreamTable.close(mut t: StreamTable, id: u64) {
-    let kept: Vec<StreamSlot> = []
-    for i in 0..t.slots.len() {
-        if t.slots[i].id != id {
-            kept.push(t.slots[i])
+pub fn CoreState.remove_slot(mut st: CoreState, id: u64) {
+    let kept: Vec<FlightSlot> = []
+    for i in 0..st.slots.len() {
+        if st.slots[i].id != id {
+            kept.push(std.mem.replace(mut st.slots[i], FlightSlot {
+                id: 0u64, kind: .Fake, idx: 0u64, last_ms: 0u64, queue: [], closed: true
+            }))
         }
     }
-    t.slots = move kept
+    st.slots = move kept
 }
 
-pub fn StreamTable.step(mut t: StreamTable, id: u64) -> (Option<str>, bool) {
-    for i in 0..t.slots.len() {
-        if t.slots[i].id == id {
-            let s = t.slots[i]
-            if s.idx > 0u64 && t.now_ms < s.last_ms + TOKEN_INTERVAL_MS {
+pub fn CoreState.step(mut st: CoreState, id: u64) -> (Option<str>, bool) {
+    for i in 0..st.slots.len() {
+        if st.slots[i].id == id {
+            if st.slots[i].kind == .Live {
+                if !st.slots[i].queue.is_empty() {
+                    let chunk: str = ""
+                    for q in 0..st.slots[i].queue.len() {
+                        chunk.push(st.slots[i].queue[q])
+                    }
+                    st.slots[i].queue.clear()
+                    let done = st.slots[i].closed
+                    if done {
+                        st.remove_slot(id)
+                    }
+                    return (.Some(chunk), done)
+                }
+                if st.slots[i].closed {
+                    st.remove_slot(id)
+                    return (.None, true)
+                }
                 return (.None, false)
             }
-            let (frame, done) = next_sse_frame(s.idx)
+            if st.slots[i].idx > 0u64 && st.now_ms < st.slots[i].last_ms + TOKEN_INTERVAL_MS {
+                return (.None, false)
+            }
+            let (frame, done) = next_sse_frame(st.slots[i].idx)
             if done {
-                t.close(id)
+                st.remove_slot(id)
                 return (.Some(frame), true)
             }
-            t.slots[i] = StreamSlot { id: s.id, idx: s.idx + 1u64, last_ms: t.now_ms }
+            st.slots[i].idx = st.slots[i].idx + 1u64
+            st.slots[i].last_ms = st.now_ms
             return (.Some(frame), false)
         }
     }
     (.None, true)
+}
+
+pub fn CoreState.cancel_active(mut st: CoreState) -> bool {
+    if st.active_cancel is .Some(src) {
+        src.cancel()
+        return true
+    }
+    false
+}
+
+pub fn close_opt_cancel(move opt: Option<std.tasks.CancelSource>) {
+    match move opt {
+        .Some(src) => src.close()
+        .None => ()
+    }
+}
+
+pub fn CoreState.take_and_close_cancel(mut st: CoreState) {
+    let prev = std.mem.replace(mut st.active_cancel, .None)
+    close_opt_cancel(move prev)
+    st.active_msg_id = ""
+}
+
+pub fn release_core_state(move state: std.sync.Shared<std.sync.Mutex<CoreState>>) {
+    std.sync.Shared.release_mutex_with(move state, { move st =>
+        let CoreState { active_cancel, .. } = move st
+        close_opt_cancel(move active_cancel)
+    })
+}
+
+pub linear struct ChatJob {
+    pub fid: u64
+    pub sid: str
+    pub mid: str
+    pub cfg: ProviderConfig
+    pub msgs_json: str
+    pub cancel_src: std.tasks.CancelSource
+}
+
+pub fn close_chat_job(move job: ChatJob) {
+    let ChatJob { cancel_src, .. } = move job
+    cancel_src.close()
+}
+
+pub fn run_chat_job(
+    move job: ChatJob,
+    state: std.sync.Shared<std.sync.Mutex<CoreState>>,
+    handle: http.ServerHandle,
+) needs { std.sys.Fs, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let ChatJob { fid, sid, mid, cfg, msgs_json, cancel_src } = move job
+    let cancel_tok = cancel_src.token()
+    let (complete, reason) = stream_openai_chat(
+        cfg,
+        msgs_json,
+        cancel_tok,
+        { delta =>
+            std.sync.Shared.with_mutex(state, { mut st =>
+                st.store.append_assistant_delta(sid, mid, delta) catch {
+                    err => std.sys.Stdio.eprintln("bit_core: delta persist failed: ${std.text.show(err)}")
+                }
+                st.push_frame(fid, format_sse_token(delta), false)
+            })
+            handle.wake()
+        }
+    )
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.store.append_assistant_end(sid, mid, complete, reason) catch {
+            err => std.sys.Stdio.eprintln("bit_core: end persist failed: ${std.text.show(err)}")
+        }
+        if st.active_msg_id == mid {
+            st.take_and_close_cancel()
+        }
+        st.push_frame(fid, format_sse_end(complete, reason), true)
+    })
+    handle.wake()
+    cancel_src.close()
 }
 
 priv fn auth_header_of(req: http.Request) -> Option<str> {
@@ -93,6 +234,21 @@ priv fn auth_header_of(req: http.Request) -> Option<str> {
     }
 }
 
+priv fn req_body_str(req: http.Request) -> str {
+    let rx = req.rx.view_of()
+    let off = req.body_span.off.to_u64()
+    let len = req.body_span.len.to_u64()
+    if len == 0u64 || off + len > rx.len() {
+        return ""
+    }
+    let slice = rx[off..(off + len)]
+    let v: Vec<u8> = Vec.new()
+    for i in 0..slice.len() {
+        v.push(slice[i])
+    }
+    (try std.text.from_utf8(v)).ok() ?? ""
+}
+
 priv fn json_reply(status: u16, body: str) -> http.Response {
     http.Response {
         status: status
@@ -106,9 +262,20 @@ priv fn unauthorized_reply() -> http.Response {
     json_reply(401u16, "{\"error\":\"unauthorized\"}")
 }
 
-pub layer BitCoreTicker(table: std.sync.Shared<std.sync.Mutex<StreamTable>>, handle: http.ServerHandle): http.Ticker {
+priv fn format_sse_end(complete: bool, reason: str) -> str {
+    let st = if complete { "complete" } else { "incomplete" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.sse_event(mut buf, "", "", "{\"done\":true,\"status\":\"$st\",\"reason\":\"${escape_json(reason)}\"}")
+    http.sse_event(mut buf, "", "", "[DONE]")
+    (try buf.to_str()).ok() ?? "data: [DONE]\n\n"
+}
+
+pub layer BitCoreTicker(
+    state: std.sync.Shared<std.sync.Mutex<CoreState>>,
+    handle: http.ServerHandle
+): http.Ticker {
     fn on_tick(now_ms: u64) -> http.TickAction {
-        let due = std.sync.Shared.with_mutex(table, { mut t => t.has_due(now_ms) })
+        let due = std.sync.Shared.with_mutex(state, { mut st => st.has_due(now_ms) })
         if due {
             handle.wake()
         }
@@ -119,12 +286,18 @@ pub layer BitCoreTicker(table: std.sync.Shared<std.sync.Mutex<StreamTable>>, han
 pub layer BitCoreEx(
     token: str,
     handle: http.ServerHandle,
-    table: std.sync.Shared<std.sync.Mutex<StreamTable>>
-): http.Exchange {
+    state: std.sync.Shared<std.sync.Mutex<CoreState>>,
+    job_tx: std.sync.Sink<ChatJob>,
+): http.Exchange needs { std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
         b.add(http.Method.Post, "/stream", ROUTE_STREAM)?
         b.add(http.Method.Post, "/shutdown", ROUTE_SHUTDOWN)?
+        b.add(http.Method.Get, "/config", ROUTE_CONFIG_GET)?
+        b.add(http.Method.Post, "/config", ROUTE_CONFIG_POST)?
+        b.add(http.Method.Get, "/sessions", ROUTE_SESSIONS)?
+        b.add(http.Method.Post, "/chat", ROUTE_CHAT)?
+        b.add(http.Method.Post, "/cancel", ROUTE_CANCEL)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -135,14 +308,102 @@ pub layer BitCoreEx(
         if meta.route_id == ROUTE_HEALTH {
             return .Reply(json_reply(200u16, "{\"status\":\"ok\",\"version\":\"0.1.0\",\"blood\":\"0.0.28\",\"host\":\"127.0.0.1\",\"streaming\":\"incremental\"}"))
         }
+        if meta.route_id == ROUTE_CONFIG_GET {
+            let body = std.sync.Shared.with_mutex(state, { st =>
+                let has_key = if st.provider.api_key.is_empty() { "false" } else { "true" }
+                "{\"base_url\":\"${escape_json(st.provider.base_url)}\",\"model\":\"${escape_json(st.provider.model)}\",\"has_key\":$has_key}"
+            })
+            return .Reply(json_reply(200u16, body))
+        }
+        if meta.route_id == ROUTE_CONFIG_POST {
+            let raw = req_body_str(req)
+            let base_opt = json_str_field(raw, "base_url")
+            let model_opt = json_str_field(raw, "model")
+            let key_opt = json_str_field(raw, "api_key")
+            std.sync.Shared.with_mutex(state, { mut st =>
+                if base_opt is .Some(b) { st.provider.base_url = b }
+                if model_opt is .Some(m) { st.provider.model = m }
+                if key_opt is .Some(k) { st.provider.api_key = k }
+            })
+            let has_key = std.sync.Shared.with_mutex(state, { st => !st.provider.api_key.is_empty() })
+            return .Reply(json_reply(200u16, "{\"status\":\"ok\",\"has_key\":${if has_key { "true" } else { "false" }}}"))
+        }
+        if meta.route_id == ROUTE_SESSIONS {
+            let body = std.sync.Shared.with_mutex(state, { st => st.store.to_sessions_json() })
+            return .Reply(json_reply(200u16, body))
+        }
+        if meta.route_id == ROUTE_CANCEL {
+            let did = std.sync.Shared.with_mutex(state, { mut st => st.cancel_active() })
+            return .Reply(json_reply(200u16, "{\"cancelled\":${if did { "true" } else { "false" }}}"))
+        }
         if meta.route_id == ROUTE_STREAM {
-            let fid = std.sync.Shared.with_mutex(table, { mut t => t.open() })
+            let fid = std.sync.Shared.with_mutex(state, { mut st => st.open_flight(.Fake) })
+            return .Pull {
+                head: http.ResponseHead.sse()
+                flight: http.FlightId.new(fid)
+            }
+        }
+        if meta.route_id == ROUTE_CHAT {
+            let raw = req_body_str(req)
+            let sid = json_str_field(raw, "session") ?? "default"
+            let user_msg = json_str_field(raw, "message") ?? ""
+            if user_msg.trim().is_empty() {
+                return .Reply(json_reply(400u16, "{\"error\":\"empty_message\"}"))
+            }
+
+            let cancel_src = std.tasks.CancelSource.new()
+            let cancel_store = cancel_src.share()
+
+            let (fid, mid, pcfg, msgs_json) = std.sync.Shared.with_mutex(state, { mut st =>
+                let _ = st.cancel_active()
+                st.take_and_close_cancel()
+                let _ = st.store.append_user(sid, user_msg) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("bit_core: user persist failed: ${std.text.show(err)}")
+                        ""
+                    }
+                }
+                let aid = (try st.store.append_assistant_start(sid, st.provider.model)).ok() ?? "m0"
+                let fid = st.open_flight(.Live)
+                let old_cancel = std.mem.replace(mut st.active_cancel, .Some(move cancel_store))
+                close_opt_cancel(move old_cancel)
+                st.active_msg_id = aid.clone()
+                let cfg = ProviderConfig {
+                    base_url: st.provider.base_url.clone()
+                    model: st.provider.model.clone()
+                    api_key: st.provider.api_key.clone()
+                }
+                let hist = st.store.build_messages_json(sid)
+                (fid, aid, move cfg, hist)
+            })
+
+            let job = ChatJob {
+                fid: fid
+                sid: sid.clone()
+                mid: mid.clone()
+                cfg: move pcfg
+                msgs_json: msgs_json
+                cancel_src: move cancel_src
+            }
+            match job_tx.try_send(move job) {
+                .Ok(()) => ()
+                .Err(.Full { item }) => {
+                    close_chat_job(move item)
+                    return .Reply(json_reply(503u16, "{\"error\":\"queue_full\"}"))
+                }
+                .Err(.Closed { item }) => {
+                    close_chat_job(move item)
+                    return .Reply(json_reply(503u16, "{\"error\":\"shutting_down\"}"))
+                }
+            }
+
             return .Pull {
                 head: http.ResponseHead.sse()
                 flight: http.FlightId.new(fid)
             }
         }
         if meta.route_id == ROUTE_SHUTDOWN {
+            let _ = std.sync.Shared.with_mutex(state, { mut st => st.cancel_active() })
             handle.shutdown()
             return .Reply(json_reply(200u16, "{\"status\":\"stopping\"}"))
         }
@@ -151,7 +412,7 @@ pub layer BitCoreEx(
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let fid = flight.raw()
-        let (frame_opt, done) = std.sync.Shared.with_mutex(table, { mut t => t.step(fid) })
+        let (frame_opt, done) = std.sync.Shared.with_mutex(state, { mut st => st.step(fid) })
         match frame_opt {
             .Some(frame) => {
                 out.push_str(frame)
@@ -162,11 +423,14 @@ pub layer BitCoreEx(
             }
         }
     }
+}
 
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        if meta.route_id == ROUTE_STREAM && meta.request_id != 0u64 {
-            // Flight cleanup happens on completion; stale entries only remain if aborted mid-stream.
-            ()
+pub fn resolve_data_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("BIT_DATA_DIR") {
+        .Some(d) => std.path.join(d.trim(), "sessions.jsonl")
+        .None => match std.sys.Env.var_non_empty("LOCALAPPDATA") {
+            .Some(base) => std.path.join(std.path.join(base.trim(), "BITDesktop"), "sessions.jsonl")
+            .None => "sessions.jsonl"
         }
     }
 }

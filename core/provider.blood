@@ -1,0 +1,148 @@
+namespace bit_core
+
+pub struct ProviderConfig {
+    pub base_url: str
+    pub model: str
+    pub api_key: str
+}
+
+pub fn ProviderConfig.empty() -> ProviderConfig {
+    ProviderConfig {
+        base_url: ""
+        model: ""
+        api_key: ""
+    }
+}
+
+pub fn is_loopback_http(url: str) -> bool {
+    if !url.starts_with("http://") {
+        return false
+    }
+    let rest = url[7..url.len()]
+    rest.starts_with("127.0.0.1:")
+        || rest.starts_with("127.0.0.1/")
+        || rest == "127.0.0.1"
+        || rest.starts_with("localhost:")
+        || rest.starts_with("localhost/")
+        || rest == "localhost"
+        || rest.starts_with("[::1]:")
+        || rest.starts_with("[::1]/")
+}
+
+pub fn chat_completions_url(base_url: str) -> str {
+    let trimmed = base_url.trim()
+    let clean = if trimmed.ends_with("/") {
+        trimmed[0..(trimmed.len() - 1u64)].clone()
+    } else {
+        trimmed.clone()
+    }
+    "${clean}/chat/completions"
+}
+
+pub fn build_chat_request_body(model: str, messages_json: str) -> str {
+    "{\"model\":\"${escape_json(model)}\",\"stream\":true,\"messages\":$messages_json}"
+}
+
+pub fn stream_openai_chat(
+    cfg: ProviderConfig,
+    messages_json: str,
+    cancel: std.tasks.CancelToken,
+    on_delta: |str| -> (),
+) -> (bool, str)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        return (false, "error: missing base_url or model")
+    }
+    let url = chat_completions_url(cfg.base_url)
+    let is_local_http = is_loopback_http(url)
+    if !url.starts_with("https://") && !is_local_http {
+        return (false, "error: remote provider must use https://")
+    }
+
+    let body = build_chat_request_body(cfg.model, messages_json)
+    let req0 = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 15_000u64, headers_ms: 30_000u64, idle_ms: 60_000u64, total_ms: 0u64 })
+    let req = if !cfg.api_key.is_empty() {
+        (try req0.with_bearer(cfg.api_key)).ok() ?? http.ClientRequest.post(url)
+    } else {
+        move req0
+    }
+    let scfg = http.StreamConfig {
+        allow_http: is_local_http
+        allow_private_ips: is_local_http
+        read_chunk_bytes: 0u64
+        max_head_bytes: http.MAX_REPLY_HEAD
+        max_body_bytes: .None
+    }
+
+    let opened = try {
+        http.HttpStream.open_with_cancel(req, scfg, cancel)?
+    } catch {
+        err => {
+            if cancel.is_cancelled() {
+                return (false, "cancelled")
+            }
+            return (false, "error: ${std.text.show(err)}")
+        }
+    }
+    if !opened.is_ok() {
+        let code = opened.status()
+        opened.close()
+        return (false, "error: provider HTTP $code")
+    }
+
+    let parser = http.SseParser.new()
+    let done_ok = false
+    let reason = "done"
+    loop {
+        if cancel.is_cancelled() {
+            done_ok = false
+            reason = "cancelled"
+            break
+        }
+        let next = try {
+            opened.next_sse_with_cancel(mut parser, cancel)?
+        } catch {
+            err => {
+                if cancel.is_cancelled() {
+                    done_ok = false
+                    reason = "cancelled"
+                } else {
+                    done_ok = false
+                    reason = "error: ${std.text.show(err)}"
+                }
+                break
+            }
+        }
+        match next {
+            .None => {
+                if cancel.is_cancelled() {
+                    done_ok = false
+                    reason = "cancelled"
+                } else {
+                    done_ok = true
+                    reason = "done"
+                }
+                break
+            }
+            .Some(ev) => {
+                let d = ev.data.trim()
+                if d == "[DONE]" {
+                    done_ok = true
+                    reason = "done"
+                    break
+                }
+                if extract_openai_delta(d) is .Some(tok) {
+                    if !tok.is_empty() {
+                        on_delta(tok)
+                    }
+                }
+            }
+        }
+    }
+    // Always close the underlying HTTP/TLS socket immediately on exit or cancel.
+    opened.close()
+    (done_ok, reason)
+}

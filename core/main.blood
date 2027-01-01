@@ -1,44 +1,135 @@
 namespace bit_core
 
-pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
-    provide { std.sys.Host } {
+priv linear struct ServerInit {
+    priv srv: http.BoundServer
+    priv h_ex: http.ServerHandle
+    priv h_tk: http.ServerHandle
+    priv state: std.sync.Shared<std.sync.Mutex<CoreState>>
+    priv state_tk: std.sync.Shared<std.sync.Mutex<CoreState>>
+    priv job_tx: std.sync.Sink<ChatJob>
+}
+
+priv fn close_server_init(move init: ServerInit) needs { std.sys.Net } {
+    let ServerInit { srv, h_ex, h_tk, state, state_tk, job_tx } = move init
+    srv.close()
+    h_ex.release()
+    h_tk.release()
+    release_core_state(move state)
+    release_core_state(move state_tk)
+    std.sync.Sink.close(job_tx)
+    std.sync.Sink.release(move job_tx)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.tls.Live, http.DnsLookup } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--tls-probe" {
+            return run_tls_probe(args)?
+        }
         let token = resolve_token()?
         let port = resolve_port()
+        let data_path = resolve_data_path()
         let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(
             http.ServerConfig {
                 addr: http.LOOPBACK
                 port: port
-                tick_ms: .Some(60u64)
+                tick_ms: .Some(40u64)
                 drain_ms: 500u64
             }
         )?
         let actual_port = srv.port()
         let h_ex = handle.share()
         let h_tk = handle.share()
-        let table = std.sync.Shared.new_mutex<StreamTable>(StreamTable.new())
-        let table_tk = table.share()
-        defer handle.release()
-        defer h_ex.release()
-        defer h_tk.release()
-        defer std.sync.Shared.release_mutex(move table)
-        defer std.sync.Shared.release_mutex(move table_tk)
+        let h_job = handle.share()
+        let state = std.sync.Shared.new_mutex<CoreState>(CoreState.new(data_path))
+        let state_tk = state.share()
+        let state_job = state.share()
 
-        // Print readiness line on stdout without ever logging the bearer token.
+        // Print readiness line on stdout without ever logging the bearer token or API key.
         let write_ok = (try std.sys.Stdio.write_out("BIT_CORE_READY host=127.0.0.1 port=$actual_port\n")) is .Ok(())
         if !write_ok {
             srv.close()
+            handle.release()
+            h_ex.release()
+            h_tk.release()
+            h_job.release()
+            release_core_state(move state)
+            release_core_state(move state_tk)
+            release_core_state(move state_job)
             return 1u8
         }
 
-        provide {
-            BitCoreEx(token, h_ex, table),
-            BitCoreTicker(table_tk, h_tk),
-            http.SseHub.None,
-            http.WorkerLane.None,
-            http.PipeLane.None
-        } {
-            srv.run()?
+        let job_ch = std.sync.Channel.new<ChatJob>(0u64)
+        let job_tx = job_ch.sink()
+        let init = ServerInit {
+            srv: move srv
+            h_ex: move h_ex
+            h_tk: move h_tk
+            state: move state
+            state_tk: move state_tk
+            job_tx: move job_tx
         }
+        let srv_ch = std.sync.Channel.new<ServerInit>(1u64)
+        match srv_ch.try_send(move init) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => close_server_init(move item)
+            .Err(.Closed { item }) => close_server_init(move item)
+        }
+        std.sync.Channel.close(srv_ch)
+        defer handle.release()
+        defer h_job.release()
+        defer release_core_state(move state_job)
+
+        let srv_res: std.Result<(), std.sys.IoError> = .Ok(())
+        scope {
+            let srv_task = fork {
+                let r: std.Result<(), std.sys.IoError> = .Ok(())
+                match (try srv_ch.recv()) {
+                    .Ok(si) => {
+                        let ServerInit { srv: srv_owned, h_ex: hx, h_tk: ht, state: sx, state_tk: st, job_tx: jtx } = move si
+                        provide {
+                            BitCoreEx(token.clone(), hx, sx, jtx),
+                            BitCoreTicker(st, ht),
+                            http.SseHub.None,
+                            http.WorkerLane.None,
+                            http.PipeLane.None
+                        } {
+                            srv_owned.run() catch {
+                                http.RouteConflict.Duplicate { .. }
+                                | http.RouteConflict.AmbiguousParam { .. }
+                                | http.RouteConflict.AmbiguousAffix { .. }
+                                | http.RouteConflict.DuplicateRouteId { .. }
+                                | http.RouteConflict.InvalidPattern { .. }
+                                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                                    r = .Err(std.sys.io_of(std.os.EINVAL, "route conflict"))
+                                }
+                                err => { r = .Err(err) }
+                            }
+                        }
+                        hx.release()
+                        ht.release()
+                        release_core_state(move sx)
+                        release_core_state(move st)
+                        std.sync.Sink.close(jtx)
+                        std.sync.Sink.release(move jtx)
+                    }
+                    .Err(_) => {
+                        r = .Err(std.sys.io_of(std.os.EINVAL, "server channel closed"))
+                    }
+                }
+                r
+            }
+            loop {
+                match (try job_ch.recv()) {
+                    .Ok(job) => run_chat_job(move job, state_job, h_job)
+                    .Err(_) => break
+                }
+            }
+            srv_res = srv_task.join_ok()
+        }
+        std.sync.Channel.close_drain(move srv_ch, { move si => close_server_init(move si) })
+        std.sync.Channel.close_drain(move job_ch, { move j => close_chat_job(move j) })
+        srv_res?
         0u8
     }
 }

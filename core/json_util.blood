@@ -1,0 +1,27 @@
+namespace bit_core
+
+pub fn escape_json(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    let quoted = w.finish()
+    if quoted.len() >= 2u64 {
+        quoted[1..(quoted.len() - 1u64)].clone()
+    } else {
+        ""
+    }
+}
+
+pub fn json_str_field(src: str, key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(src).view_of())
+    let f = (try cur.field(key)).ok()?
+    (try f.as_str()).ok()
+}
+
+pub fn extract_openai_delta(data: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+    let choices = (try cur.field("choices")).ok()?
+    let first = (try choices.index(0u64)).ok()?
+    let delta = (try first.field("delta")).ok()?
+    let content = (try delta.field("content")).ok()?
+    (try content.as_str()).ok()
+}

@@ -43,32 +43,107 @@ test "SSE fake stream formats valid data frames ending in DONE" {
     assert dd
 }
 
-test "StreamTable paces tokens incrementally until DONE" {
-    let t = StreamTable.new()
-    let fid = t.open()
-    let _ = t.has_due(1000u64)
-    let (f0, d0) = t.step(fid)
-    assert f0 is .Some(_)
-    assert !d0
+test "CoreState paces fake stream tokens incrementally until DONE" {
+    provide { std.sys.MemFs } {
+        let st = CoreState.new("/tmp/bit-test-sessions.jsonl")
+        let fid = st.open_flight(.Fake)
+        let _ = st.has_due(1000u64)
+        let (f0, d0) = st.step(fid)
+        assert f0 is .Some(_)
+        assert !d0
 
-    // Before TOKEN_INTERVAL_MS elapses, next pull waits.
-    let _ = t.has_due(1050u64)
-    let (fw, dw) = t.step(fid)
-    assert fw is .None
-    assert !dw
+        // Before TOKEN_INTERVAL_MS elapses, next pull waits.
+        let _ = st.has_due(1050u64)
+        let (fw, dw) = st.step(fid)
+        assert fw is .None
+        assert !dw
 
-    // Advance past every token interval through DONE.
-    let now = 1000u64
-    let done_seen = false
-    for _i in 0..fake_tokens().len() {
-        now = now + TOKEN_INTERVAL_MS
-        let _ = t.has_due(now)
-        let (f, d) = t.step(fid)
-        assert f is .Some(_)
-        if d {
-            done_seen = true
+        // Advance past every token interval through DONE.
+        let now = 1000u64
+        let done_seen = false
+        for _i in 0..fake_tokens().len() {
+            now = now + TOKEN_INTERVAL_MS
+            let _ = st.has_due(now)
+            let (f, d) = st.step(fid)
+            assert f is .Some(_)
+            if d {
+                done_seen = true
+            }
         }
+        assert done_seen
+        assert st.slots.len() == 0
+        let CoreState { active_cancel, .. } = move st
+        close_opt_cancel(move active_cancel)
     }
-    assert done_seen
-    assert t.slots.len() == 0
+}
+
+test "escape_json handles quotes, slashes, newlines, and UTF-8" {
+    let s = "hi \"bit\"\\\n\t·ok"
+    let e = escape_json(s)
+    assert e == "hi \\\"bit\\\"\\\\\\n\\t·ok"
+}
+
+test "json helpers parse fields and OpenAI SSE deltas" {
+    let payload = "{\"base_url\":\"http://127.0.0.1:9000\"}"
+    assert json_str_field(payload, "base_url") == .Some("http://127.0.0.1:9000")
+    assert json_str_field(payload, "missing") == .None
+
+    let chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}"
+    assert extract_openai_delta(chunk) == .Some("Hello ")
+    let role_chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}"
+    assert extract_openai_delta(role_chunk) == .None
+}
+
+test "provider URL checks allow loopback http and require https remotely" {
+    assert is_loopback_http("http://127.0.0.1:8080/v1/chat/completions")
+    assert is_loopback_http("http://localhost:11434/v1/chat/completions")
+    assert is_loopback_http("http://[::1]:9000/chat/completions")
+    assert !is_loopback_http("http://api.openai.com/v1/chat/completions")
+    assert !is_loopback_http("https://api.openai.com/v1/chat/completions")
+    assert chat_completions_url("https://api.example.com/v1/") == "https://api.example.com/v1/chat/completions"
+    assert chat_completions_url("https://api.example.com/v1") == "https://api.example.com/v1/chat/completions"
+    let body = build_chat_request_body("gpt-test", "[{\"role\":\"user\",\"content\":\"hi\"}]")
+    assert body.contains("\"model\":\"gpt-test\"")
+    assert body.contains("\"stream\":true")
+}
+
+test "SessionStore appends, reloads, and marks interrupted replies incomplete" {
+    provide { std.sys.MemFs } {
+        let path = "/tmp/bit-phase1-store.jsonl"
+        let s1 = SessionStore.load(path)
+        let _ = s1.append_user("default", "Remember code 7741")?
+        let m1 = s1.append_assistant_start("default", "fake-model")?
+        s1.append_assistant_delta("default", m1, "Got it, ")?
+        s1.append_assistant_delta("default", m1, "7741.")?
+        s1.append_assistant_end("default", m1, true, "done")?
+
+        // Simulate a crashed reply (assistant_start + delta, no assistant_end).
+        let _ = s1.append_user("default", "Tell me a long story")?
+        let m2 = s1.append_assistant_start("default", "fake-model")?
+        s1.append_assistant_delta("default", m2, "Once upon")?
+
+        // Reload from disk (MemFs).
+        let s2 = SessionStore.load(path)
+        assert s2.sessions.len() == 1
+        let msgs = s2.sessions[0].messages.view_of()
+        assert msgs.len() == 4
+        assert msgs[0].role == .User
+        assert msgs[0].text == "Remember code 7741"
+        assert msgs[1].role == .Assistant
+        assert msgs[1].text == "Got it, 7741."
+        assert msgs[1].status == .Complete
+        assert msgs[3].role == .Assistant
+        assert msgs[3].text == "Once upon"
+        assert msgs[3].status == .Incomplete
+        assert msgs[3].reason == "interrupted"
+
+        let hist = s2.build_messages_json("default")
+        assert hist.contains("Remember code 7741")
+        assert hist.contains("Got it, 7741.")
+        assert hist.contains("Once upon")
+
+        let json_out = s2.to_sessions_json()
+        assert json_out.contains("\"status\":\"incomplete\"")
+        assert json_out.contains("\"reason\":\"interrupted\"")
+    }
 }

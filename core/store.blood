@@ -1,0 +1,261 @@
+namespace bit_core
+
+@derive(Copy, Eq)
+pub enum StoredRole {
+    User
+    Assistant
+}
+
+@derive(Copy, Eq)
+pub enum MsgStatus {
+    Complete
+    Incomplete
+}
+
+pub struct StoredMessage {
+    pub id: str
+    pub role: StoredRole
+    pub text: str
+    pub status: MsgStatus
+    pub reason: str
+}
+
+pub struct StoredSession {
+    pub id: str
+    pub title: str
+    pub messages: Vec<StoredMessage>
+}
+
+pub struct SessionStore {
+    pub path: str
+    pub next_msg_num: u64
+    pub sessions: Vec<StoredSession>
+}
+
+pub fn role_str(r: StoredRole) -> str {
+    match r {
+        .User => "user"
+        .Assistant => "assistant"
+    }
+}
+
+pub fn status_str(st: MsgStatus) -> str {
+    match st {
+        .Complete => "complete"
+        .Incomplete => "incomplete"
+    }
+}
+
+pub fn SessionStore.empty(path: str) -> SessionStore {
+    SessionStore {
+        path: path.clone()
+        next_msg_num: 1u64
+        sessions: []
+    }
+}
+
+priv fn find_session_idx(sessions: [StoredSession], id: str) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_message_idx(msgs: [StoredMessage], id: str) -> Option<u64> {
+    for i in 0..msgs.len() {
+        if msgs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn apply_event_line(mut store: SessionStore, line: str) {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let .Some(ev_type) = json_str_field(trimmed, "type") else {
+        return
+    }
+    if ev_type == "session_created" {
+        let .Some(sid) = json_str_field(trimmed, "id") else { return }
+        let title = json_str_field(trimmed, "title") ?? "New Session"
+        if find_session_idx(store.sessions.view_of(), sid) is .None {
+            store.sessions.push(StoredSession { id: sid, title: title, messages: [] })
+        }
+        return
+    }
+    if ev_type == "message_user" {
+        let .Some(sid) = json_str_field(trimmed, "session") else { return }
+        let .Some(mid) = json_str_field(trimmed, "id") else { return }
+        let text = json_str_field(trimmed, "text") ?? ""
+        store.next_msg_num = store.next_msg_num + 1u64
+        let six = match find_session_idx(store.sessions.view_of(), sid) {
+            .Some(ix) => ix
+            .None => {
+                store.sessions.push(StoredSession { id: sid.clone(), title: text.clone(), messages: [] })
+                store.sessions.len() - 1u64
+            }
+        }
+        store.sessions[six].messages.push(StoredMessage {
+            id: mid
+            role: .User
+            text: text
+            status: .Complete
+            reason: "done"
+        })
+        return
+    }
+    if ev_type == "assistant_start" {
+        let .Some(sid) = json_str_field(trimmed, "session") else { return }
+        let .Some(mid) = json_str_field(trimmed, "id") else { return }
+        store.next_msg_num = store.next_msg_num + 1u64
+        let six = match find_session_idx(store.sessions.view_of(), sid) {
+            .Some(ix) => ix
+            .None => {
+                store.sessions.push(StoredSession { id: sid.clone(), title: "Session", messages: [] })
+                store.sessions.len() - 1u64
+            }
+        }
+        // Start marked incomplete until assistant_end confirms completion.
+        store.sessions[six].messages.push(StoredMessage {
+            id: mid
+            role: .Assistant
+            text: ""
+            status: .Incomplete
+            reason: "interrupted"
+        })
+        return
+    }
+    if ev_type == "assistant_delta" {
+        let .Some(sid) = json_str_field(trimmed, "session") else { return }
+        let .Some(mid) = json_str_field(trimmed, "id") else { return }
+        let delta = json_str_field(trimmed, "delta") ?? ""
+        let .Some(six) = find_session_idx(store.sessions.view_of(), sid) else { return }
+        let .Some(mix) = find_message_idx(store.sessions[six].messages.view_of(), mid) else { return }
+        store.sessions[six].messages[mix].text.push(delta)
+        return
+    }
+    if ev_type == "assistant_end" {
+        let .Some(sid) = json_str_field(trimmed, "session") else { return }
+        let .Some(mid) = json_str_field(trimmed, "id") else { return }
+        let st = json_str_field(trimmed, "status") ?? "incomplete"
+        let reason = json_str_field(trimmed, "reason") ?? "interrupted"
+        let .Some(six) = find_session_idx(store.sessions.view_of(), sid) else { return }
+        let .Some(mix) = find_message_idx(store.sessions[six].messages.view_of(), mid) else { return }
+        store.sessions[six].messages[mix].status = if st == "complete" { .Complete } else { .Incomplete }
+        store.sessions[six].messages[mix].reason = reason
+    }
+}
+
+pub fn SessionStore.load(path: str) -> SessionStore needs { std.sys.Fs } {
+    let store = SessionStore.empty(path)
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return store
+    }
+    let content = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        apply_event_line(mut store, lines[i])
+    }
+    store
+}
+
+priv fn append_raw_line(path: str, json_line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.contains("/") || path.contains("\\") {
+        let parent_opt: Option<str> = (try std.path.parent(path)).ok()
+        if parent_opt is .Some(parent) {
+            if !parent.is_empty() && !((try std.sys.Fs.exists(parent)).ok() ?? false) {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+        }
+    }
+    let line = "${json_line}\n"
+    let bytes = std.bytes.of_str(line)
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+}
+
+pub fn SessionStore.ensure_session(mut store: SessionStore, sid: str, title: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if find_session_idx(store.sessions.view_of(), sid) is .Some(_) {
+        return
+    }
+    let line = "{\"type\":\"session_created\",\"id\":\"${escape_json(sid)}\",\"title\":\"${escape_json(title)}\"}"
+    append_raw_line(store.path, line)?
+    apply_event_line(mut store, line)
+}
+
+pub fn SessionStore.append_user(mut store: SessionStore, sid: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.ensure_session(sid, text)?
+    let mid = "m${store.next_msg_num}"
+    let line = "{\"type\":\"message_user\",\"session\":\"${escape_json(sid)}\",\"id\":\"$mid\",\"text\":\"${escape_json(text)}\"}"
+    append_raw_line(store.path, line)?
+    apply_event_line(mut store, line)
+    mid
+}
+
+pub fn SessionStore.append_assistant_start(mut store: SessionStore, sid: str, model: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mid = "m${store.next_msg_num}"
+    let line = "{\"type\":\"assistant_start\",\"session\":\"${escape_json(sid)}\",\"id\":\"$mid\",\"model\":\"${escape_json(model)}\"}"
+    append_raw_line(store.path, line)?
+    apply_event_line(mut store, line)
+    mid
+}
+
+pub fn SessionStore.append_assistant_delta(mut store: SessionStore, sid: str, mid: str, delta: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = "{\"type\":\"assistant_delta\",\"session\":\"${escape_json(sid)}\",\"id\":\"${escape_json(mid)}\",\"delta\":\"${escape_json(delta)}\"}"
+    append_raw_line(store.path, line)?
+    apply_event_line(mut store, line)
+}
+
+pub fn SessionStore.append_assistant_end(mut store: SessionStore, sid: str, mid: str, complete: bool, reason: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = if complete { "complete" } else { "incomplete" }
+    let line = "{\"type\":\"assistant_end\",\"session\":\"${escape_json(sid)}\",\"id\":\"${escape_json(mid)}\",\"status\":\"$st\",\"reason\":\"${escape_json(reason)}\"}"
+    append_raw_line(store.path, line)?
+    apply_event_line(mut store, line)
+}
+
+pub fn SessionStore.build_messages_json(store: SessionStore, sid: str) -> str {
+    let out: str = "["
+    let .Some(six) = find_session_idx(store.sessions.view_of(), sid) else {
+        return "[]"
+    }
+    let first = true
+    let msgs = store.sessions[six].messages.view_of()
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        // Include completed messages and partial interrupted replies with context preserved.
+        if m.role == .Assistant && m.text.is_empty() {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"role\":\"${role_str(m.role)}\",\"content\":\"${escape_json(m.text)}\"}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn SessionStore.to_sessions_json(store: SessionStore) -> str {
+    let out: str = "{\"sessions\":["
+    for si in 0..store.sessions.len() {
+        if si > 0 { out.push(",") }
+        let s = store.sessions[si]
+        out.push("{\"id\":\"${escape_json(s.id)}\",\"title\":\"${escape_json(s.title)}\",\"messages\":[")
+        for mi in 0..s.messages.len() {
+            if mi > 0 { out.push(",") }
+            let m = s.messages[mi]
+            out.push("{\"id\":\"${escape_json(m.id)}\",\"role\":\"${role_str(m.role)}\",\"text\":\"${escape_json(m.text)}\",\"status\":\"${status_str(m.status)}\",\"reason\":\"${escape_json(m.reason)}\"}")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
