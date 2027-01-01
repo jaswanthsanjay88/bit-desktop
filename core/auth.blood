@@ -1,0 +1,51 @@
+namespace bit_core
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+pub fn bytes_to_hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        let hi: u64 = (b >> 4).to_u64()
+        let lo: u64 = (b & 0x0Fu8).to_u64()
+        let pair: Vec<u8> = [HEX_DIGITS.byte(hi), HEX_DIGITS.byte(lo)]
+        let s = std.text.from_utf8(pair) ?? "00"
+        out.push(s)
+    }
+    out
+}
+
+pub fn generate_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32u64)?
+    bytes_to_hex(raw.view_of())
+}
+
+pub fn ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+pub fn is_authorized(header_val: Option<str>, expected_token: str) -> bool {
+    if expected_token.is_empty() {
+        return false
+    }
+    let .Some(val) = header_val else {
+        return false
+    }
+    let trimmed = val.trim()
+    if trimmed.len() <= 7 {
+        return false
+    }
+    let scheme = trimmed[0..7]
+    if !scheme.eq_ignore_ascii_case("Bearer ") {
+        return false
+    }
+    let provided = trimmed[7..trimmed.len()].trim()
+    ct_eq(provided, expected_token)
+}

@@ -1,0 +1,14 @@
+namespace bit_desktop
+
+fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let keep_streaming = apply_msg(mut s, move msg)
+    if keep_streaming {
+        cmds.after(std.time.millis(60), Msg.StreamTick)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.app.run("BIT Desktop", 1180.0, 760.0, AppState.initial(), draw, on)
+    }
+}

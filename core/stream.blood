@@ -1,0 +1,63 @@
+namespace bit_core
+
+pub const TOKEN_INTERVAL_MS: u64 = 120u64
+
+pub fn fake_tokens() -> Vec<str> {
+    [
+        "BIT ",
+        "Desktop ",
+        "core ",
+        "is ",
+        "streaming ",
+        "incrementally ",
+        "from ",
+        "Blood ",
+        "0.0.28 ",
+        "over ",
+        "127.0.0.1."
+    ]
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0x22u8 {
+            out.push("\\\"")
+        } else if b == 0x5Cu8 {
+            out.push("\\\\")
+        } else if b == 0x0Au8 {
+            out.push("\\n")
+        } else if b == 0x0Du8 {
+            out.push("\\r")
+        } else if b == 0x09u8 {
+            out.push("\\t")
+        } else {
+            let one: Vec<u8> = [b]
+            out.push(std.text.from_utf8(one) ?? "")
+        }
+    }
+    out
+}
+
+pub fn format_sse_token(token: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let payload = "{\"token\":\"${escape_json_str(token)}\"}"
+    http.sse_event(mut buf, "", "", payload)
+    (buf).to_str() ?? "data: {\"token\":\"\"}\n\n"
+}
+
+pub fn format_sse_done() -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.sse_event(mut buf, "", "", "[DONE]")
+    (buf).to_str() ?? "data: [DONE]\n\n"
+}
+
+pub fn next_sse_frame(idx: u64) -> (str, bool) {
+    let tokens = fake_tokens()
+    if idx < tokens.len() {
+        (format_sse_token(tokens[idx]), false)
+    } else {
+        (format_sse_done(), true)
+    }
+}

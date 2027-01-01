@@ -1,0 +1,57 @@
+namespace bit_desktop
+
+test "defaults to offline mode and glass sidebar enabled" {
+    let s = AppState.initial()
+    assert s.active_tab == .Chat
+    assert s.mode == .Offline
+    assert s.approval == .Default
+    assert s.glass_enabled
+    assert s.core_status == .Ready
+}
+
+test "cycles runtime mode, approval mode, and glass fallback" {
+    let s = AppState.initial()
+    let _ = apply_msg(mut s, Msg.CycleMode)
+    assert s.mode == .Hybrid
+    let _ = apply_msg(mut s, Msg.CycleMode)
+    assert s.mode == .Cloud
+    let _ = apply_msg(mut s, Msg.CycleMode)
+    assert s.mode == .Offline
+
+    let _ = apply_msg(mut s, Msg.ToggleGlass)
+    assert !s.glass_enabled
+    let _ = apply_msg(mut s, Msg.ToggleGlass)
+    assert s.glass_enabled
+
+    let _ = apply_msg(mut s, Msg.CycleApproval)
+    assert s.approval == .Auto
+}
+
+test "streams demo tokens sequentially until completion" {
+    let s = AppState.initial()
+    let again = apply_msg(mut s, Msg.StartDemoStream)
+    assert again
+    assert s.core_status == .Streaming
+
+    let total = demo_tokens().len()
+    for _i in 0..total {
+        let _ = apply_msg(mut s, Msg.StreamTick)
+    }
+    assert s.core_status == .Ready
+    assert s.streamed_text == ""
+    assert s.threads[0].messages.len() == 2
+    assert s.threads[0].messages[1].text.contains("Blood 0.0.28")
+}
+
+test "sends draft message and detects /goal" {
+    let s = AppState.initial()
+    let _ = apply_msg(mut s, Msg.NewThread)
+    assert s.active_thread == 1
+
+    let _ = apply_msg(mut s, Msg.SetDraft { text: "/goal Inspect files" })
+    let _ = apply_msg(mut s, Msg.SendDraft)
+    assert s.draft == ""
+    assert s.threads[1].messages.len() == 2
+    assert s.threads[1].messages[0].is_goal
+    assert s.threads[1].title == "/goal Inspect files"
+}

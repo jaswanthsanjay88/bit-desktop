@@ -1,4 +1,6 @@
 .blood/
+ui-rune/target/
+*.err
 *.exe
 *.dll
 *.pdb

@@ -1,0 +1,274 @@
+namespace bit_desktop
+
+priv struct InfoCard {
+    priv title: str
+    priv desc: str
+    priv meta: str
+}
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(st_root())
+    v.row("root", ui.Box.fill().with_style(root_st)) { mut v =>
+        draw_sidebar(s, mut v)
+        let main_st = v.style(st_main_solid())
+        v.col("main", ui.Box.fill().with_style(main_st)) { mut v =>
+            draw_topbar(s, mut v)
+            match s.active_tab {
+                .Chat => draw_chat_view(s, mut v)
+                .Models => draw_models_view(s, mut v)
+                .Workspace => draw_workspace_view(s, mut v)
+                .Memory => draw_memory_view(s, mut v)
+                .Settings => draw_settings_view(s, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let side_st = v.style(st_sidebar_glass(s.glass_enabled))
+    let title_st = v.style(st_text_title())
+    let caption_st = v.style(st_text_caption())
+    let muted_st = v.style(st_text_muted())
+    let new_btn_st = v.style(st_primary_btn())
+    let pill_st = v.style(st_pill(false))
+    let badge_st = v.style(ui.Style.plain().with_bg(accent()).with_color(on_accent()).with_font(font_label()).with_radius(RADIUS_SM).with_pad_xy(SPACE_SM, 4.0))
+
+    // Translucent warm-ink sidebar over Windows 11 DWM Mica (solid fallback toggle in Settings).
+    v.col("sidebar", ui.Box.col(10.0).with_w(.Fixed { pt: 256.0 }).with_h(.Fill).with_style(side_st)) { mut v =>
+        v.row("brand", ui.Box.row(SPACE_SM).with_align(.Center)) { mut v =>
+            v.text("brand_mark", "B", badge_st)
+            v.col("brand_text", ui.Box.col(1.0)) { mut v =>
+                v.text("brand_name", "BIT Desktop", title_st)
+                v.text("brand_sub", "Blood 0.0.28 · Phase 0", caption_st)
+            }
+        }
+
+        v.button_styled("new_chat", "+ New Session", new_btn_st, Msg.NewThread)
+
+        v.text("nav_hdr", "WORKSPACE", caption_st)
+        draw_nav_item(s, mut v, .Chat, "nav_chat")
+        draw_nav_item(s, mut v, .Models, "nav_models")
+        draw_nav_item(s, mut v, .Workspace, "nav_workspace")
+        draw_nav_item(s, mut v, .Memory, "nav_memory")
+        draw_nav_item(s, mut v, .Settings, "nav_settings")
+
+        v.text("threads_hdr", "SESSIONS", caption_st)
+        v.scroll("thread_list", ui.Box.col(SPACE_XS).with_w(.Fill).with_h(.Fill)) { mut v =>
+            for i in 0..s.threads.len() {
+                let is_sel = i == s.active_thread && s.active_tab == .Chat
+                let st = v.style(st_nav_btn(is_sel))
+                v.button_styled("thr_$i", s.threads[i].title, st, Msg.SelectThread { index: i })
+            }
+        }
+
+        let footer_st = v.style(st_card_alt())
+        v.col("side_footer", ui.Box.col(6.0).with_style(footer_st)) { mut v =>
+            v.text("foot_core", "Core: ${core_status_label(s.core_status)}", muted_st)
+            v.text("foot_bind", "127.0.0.1 · bearer token", caption_st)
+            v.row("foot_btns", ui.Box.row(6.0).with_w(.Fill)) { mut v =>
+                v.button_styled("btn_stream", "Stream Tokens", pill_st, Msg.StartDemoStream)
+                v.button_styled("btn_stop", "Stop", pill_st, Msg.StopCore)
+            }
+        }
+    }
+}
+
+priv fn draw_nav_item(s: AppState, mut v: ui.View<Msg>, tab: NavTab, key: str) {
+    let active = s.active_tab == tab
+    let st = v.style(st_nav_btn(active))
+    v.button_styled(key, nav_label(tab), st, Msg.SelectTab { tab: tab })
+}
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(st_topbar())
+    let heading_st = v.style(st_text_heading())
+    let cap_st = v.style(st_text_caption())
+    let core_ok = s.core_status != .Stopped
+    let core_st = v.style(st_status_pill(core_ok))
+    let mode_st = v.style(st_pill(s.mode == .Offline))
+    let appr_st = v.style(st_pill(false))
+
+    v.row("topbar", ui.Box.row(SPACE_SM_MD).with_w(.Fill).with_align(.Center).with_justify(.SpaceBetween).with_style(bar_st)) { mut v =>
+        v.col("top_title_box", ui.Box.col(2.0).with_w(.Hug)) { mut v =>
+            let title = if s.active_tab == .Chat && s.active_thread < s.threads.len() {
+                s.threads[s.active_thread].title
+            } else {
+                nav_label(s.active_tab)
+            }
+            v.text("top_title", title, heading_st)
+            v.text("top_sub", s.status_line, cap_st)
+        }
+        v.row("top_pills", ui.Box.row(SPACE_SM).with_w(.Hug).with_align(.Center)) { mut v =>
+            v.button_styled("core_pill", core_status_label(s.core_status), core_st, Msg.StartDemoStream)
+            v.button_styled("mode_pill", mode_label(s.mode), mode_st, Msg.CycleMode)
+            v.button_styled("appr_pill", "Policy: ${approval_label(s.approval)}", appr_st, Msg.CycleApproval)
+        }
+    }
+}
+
+priv fn draw_chat_view(s: AppState, mut v: ui.View<Msg>) {
+    let body_st = v.style(st_text_body())
+    let muted_st = v.style(st_text_muted())
+    let cap_st = v.style(st_text_caption())
+    let heading_st = v.style(st_text_heading())
+    let accent_st = v.style(st_text_accent())
+    let user_st = v.style(st_user_bubble())
+    let asst_st = v.style(st_assistant_bubble())
+    let card_st = v.style(st_card())
+    let pill_st = v.style(st_pill(false))
+
+    // Solid surface behind chat transcript for crisp readability.
+    v.col("chat_root", ui.Box.col(SPACE_SM_MD).with_w(.Fill).with_h(.Fill).with_pad_all(SPACE_SCREEN)) { mut v =>
+        v.scroll("chat_scroll", ui.Box.col(SPACE_SM_MD).with_w(.Fill).with_h(.Fill)) { mut v =>
+            let msg_count = if s.active_thread < s.threads.len() {
+                s.threads[s.active_thread].messages.len()
+            } else {
+                0
+            }
+            if msg_count == 0 && s.streamed_text.is_empty() {
+                v.col("empty_state", ui.Box.col(SPACE_SM_MD).with_style(card_st)) { mut v =>
+                    v.text("emp_title", "New Windows PowerShell session", heading_st)
+                    v.text("emp_desc", "Chat, code, and diffs stay on solid surfaces while the sidebar uses translucent warm-ink glass over DWM Mica.", muted_st)
+                    v.row("quick_row", ui.Box.row(SPACE_SM).with_w(.Fill)) { mut v =>
+                        v.button_styled("qp_1", "Stream test tokens", pill_st, Msg.StartDemoStream)
+                        v.button_styled("qp_2", "Preview /goal", pill_st, Msg.UseQuickPrompt { text: "/goal Inspect Windows workspace files" })
+                    }
+                }
+            } else {
+                let ix = s.active_thread
+                for m in 0..s.threads[ix].messages.len() {
+                    let role_is_user = s.threads[ix].messages[m].role == .User
+                    let bubble_st = if role_is_user { user_st } else { asst_st }
+                    let sender = if role_is_user {
+                        if s.threads[ix].messages[m].is_goal { "YOU · /GOAL" } else { "YOU" }
+                    } else {
+                        "BIT"
+                    }
+                    let role_st = if role_is_user { accent_st } else { cap_st }
+                    v.col("msg_$m", ui.Box.col(SPACE_XS).with_style(bubble_st)) { mut v =>
+                        v.text("msg_role_$m", sender, role_st)
+                        v.text("msg_txt_$m", s.threads[ix].messages[m].text, body_st)
+                    }
+                }
+                if !s.streamed_text.is_empty() {
+                    v.col("msg_live", ui.Box.col(SPACE_XS).with_style(asst_st)) { mut v =>
+                        v.text("msg_live_role", "BIT · STREAMING", accent_st)
+                        v.text("msg_live_txt", s.streamed_text, body_st)
+                    }
+                }
+            }
+        }
+
+        let input_st = v.style(st_input())
+        let send_st = v.style(st_primary_btn())
+        let clear_st = v.style(st_pill(false))
+        v.row("composer", ui.Box.row(SPACE_SM).with_w(.Fill).with_align(.Center)) { mut v =>
+            v.field(
+                "composer_input",
+                "Message BIT or type /goal ...",
+                s.draft,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: input_st },
+                { move text => Msg.SetDraft { text: text } }
+            )
+            v.button_styled("clear_btn", "Clear", clear_st, Msg.ClearDraft)
+            v.button_styled("send_btn", "Send", send_st, Msg.SendDraft)
+        }
+    }
+}
+
+priv fn draw_models_view(s: AppState, mut v: ui.View<Msg>) {
+    let heading_st = v.style(st_text_heading())
+    let muted_st = v.style(st_text_muted())
+    let cap_st = v.style(st_text_caption())
+    let card_st = v.style(st_card())
+
+    v.scroll("models_root", ui.Box.col(SPACE_MD).with_w(.Fill).with_h(.Fill).with_pad_all(SPACE_SCREEN)) { mut v =>
+        v.row("model_tabs", ui.Box.row(SPACE_SM).with_w(.Hug)) { mut v =>
+            v.button_styled("mt_browse", "Browse", v.style(st_pill(s.model_tab == .Browse)), Msg.SelectModelTab { tab: .Browse })
+            v.button_styled("mt_inst", "Installed", v.style(st_pill(s.model_tab == .Installed)), Msg.SelectModelTab { tab: .Installed })
+            v.button_styled("mt_prov", "Providers", v.style(st_pill(s.model_tab == .Providers)), Msg.SelectModelTab { tab: .Providers })
+        }
+        match s.model_tab {
+            .Browse => {
+                draw_info_card(mut v, "mc_api", InfoCard { title: "Phase 1: OpenAI-Compatible Streaming", desc: "Connect one OpenAI-compatible provider via Blood http + http.tls with streaming and cancel.", meta: "Next phase after Phase 0 approval" }, card_st, heading_st, muted_st, cap_st)
+                draw_info_card(mut v, "mc_local", InfoCard { title: "Later: Local GGUF & BitNet", desc: "Deferred until Phase 3 passes. Uses Blood gguf package for preflight validation.", meta: "Out of scope for Phase 0" }, card_st, heading_st, muted_st, cap_st)
+            }
+            .Installed => {
+                draw_info_card(mut v, "mi_none", InfoCard { title: "No local models loaded", desc: "Phase 0 proves the all-Blood Windows 11 stack (core HTTP/SSE + native UI).", meta: "Status: Phase 0" }, card_st, heading_st, muted_st, cap_st)
+            }
+            .Providers => {
+                draw_info_card(mut v, "mp_none", InfoCard { title: "BYOK API keys stay inside bit_core", desc: "API keys are never logged or embedded in UI assets. Added in Phase 1.", meta: "Security rule #7" }, card_st, heading_st, muted_st, cap_st)
+            }
+        }
+    }
+}
+
+priv fn draw_workspace_view(s: AppState, mut v: ui.View<Msg>) {
+    let heading_st = v.style(st_text_heading())
+    let muted_st = v.style(st_text_muted())
+    let cap_st = v.style(st_text_caption())
+    let card_st = v.style(st_card())
+
+    v.scroll("ws_root", ui.Box.col(SPACE_MD).with_w(.Fill).with_h(.Fill).with_pad_all(SPACE_SCREEN)) { mut v =>
+        draw_info_card(mut v, "ws_win", InfoCard { title: "Windows PowerShell + Windows Files", desc: "Phase 2 tools (list, read, search, edit, run PowerShell command) will be locked strictly to the active Windows project folder, blocking .. and reparse/symlink escapes. Shell commands default to ask.", meta: "Policy: ${approval_label(s.approval)}" }, card_st, heading_st, muted_st, cap_st)
+        draw_info_card(mut v, "ws_core", InfoCard { title: "Localhost Core Contract", desc: "bit_core binds strictly to 127.0.0.1 on an ephemeral port with a 256-bit OS CSPRNG bearer token per launch (never logged).", meta: "GET /health · POST /stream · POST /shutdown" }, card_st, heading_st, muted_st, cap_st)
+    }
+}
+
+priv fn draw_memory_view(_s: AppState, mut v: ui.View<Msg>) {
+    let heading_st = v.style(st_text_heading())
+    let muted_st = v.style(st_text_muted())
+    let cap_st = v.style(st_text_caption())
+    let card_st = v.style(st_card())
+
+    v.scroll("mem_root", ui.Box.col(SPACE_MD).with_w(.Fill).with_h(.Fill).with_pad_all(SPACE_SCREEN)) { mut v =>
+        draw_info_card(mut v, "mem_log", InfoCard { title: "Append-Only Event Log (Phase 1)", desc: "Each session will store messages, tool calls, and tool results as an append-only event log on disk so restarts reload full context.", meta: "Planned for Phase 1" }, card_st, heading_st, muted_st, cap_st)
+    }
+}
+
+priv fn draw_settings_view(s: AppState, mut v: ui.View<Msg>) {
+    let heading_st = v.style(st_text_heading())
+    let muted_st = v.style(st_text_muted())
+    let card_st = v.style(st_card())
+    let glass_label = if s.glass_enabled { "Glass Sidebar: ON (DWM Mica)" } else { "Glass Sidebar: OFF (Solid)" }
+
+    v.scroll("set_root", ui.Box.col(SPACE_MD).with_w(.Fill).with_h(.Fill).with_pad_all(SPACE_SCREEN)) { mut v =>
+        v.col("set_glass", ui.Box.col(SPACE_SM).with_style(card_st)) { mut v =>
+            v.text("sg_t", "Sidebar Glass & Solid Fallback", heading_st)
+            v.text("sg_d", "Only the sidebar uses translucent warm-ink glass over Windows 11 DWM Mica. Chat, code, and diffs remain solid.", muted_st)
+            v.row("sg_r", ui.Box.row(SPACE_SM).with_w(.Hug)) { mut v =>
+                v.button_styled("sg_btn", glass_label, v.style(st_pill(s.glass_enabled)), Msg.ToggleGlass)
+            }
+        }
+        v.col("set_mode", ui.Box.col(SPACE_SM).with_style(card_st)) { mut v =>
+            v.text("sm_t", "Runtime & Privacy Mode", heading_st)
+            v.text("sm_d", mode_description(s.mode), muted_st)
+            v.row("sm_r", ui.Box.row(SPACE_SM).with_w(.Hug)) { mut v =>
+                v.button_styled("sm_btn", "Switch Mode: ${mode_label(s.mode)}", v.style(st_pill(s.mode == .Offline)), Msg.CycleMode)
+            }
+        }
+        v.col("set_appr", ui.Box.col(SPACE_SM).with_style(card_st)) { mut v =>
+            v.text("sa_t", "Tool Approval Policy", heading_st)
+            v.text("sa_d", "Governs file writes and Windows PowerShell commands (default: ask).", muted_st)
+            v.row("sa_r", ui.Box.row(SPACE_SM).with_w(.Hug)) { mut v =>
+                v.button_styled("sa_btn", "Cycle Policy: ${approval_label(s.approval)}", v.style(st_pill(false)), Msg.CycleApproval)
+            }
+        }
+    }
+}
+
+priv fn draw_info_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    card: InfoCard,
+    card_st: ui.StyleId,
+    heading_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    cap_st: ui.StyleId
+) {
+    v.col(key, ui.Box.col(6.0).with_style(card_st)) { mut v =>
+        v.text("${key}_t", card.title, heading_st)
+        v.text("${key}_d", card.desc, muted_st)
+        v.text("${key}_m", card.meta, cap_st)
+    }
+}

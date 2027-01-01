@@ -1,0 +1,44 @@
+namespace bit_core
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    provide { std.sys.Host } {
+        let token = resolve_token()?
+        let port = resolve_port()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(
+            http.ServerConfig {
+                addr: http.LOOPBACK
+                port: port
+                tick_ms: .Some(60u64)
+                drain_ms: 500u64
+            }
+        )?
+        let actual_port = srv.port()
+        let h_ex = handle.share()
+        let h_tk = handle.share()
+        let table = std.sync.Shared.new_mutex<StreamTable>(StreamTable.new())
+        let table_tk = table.share()
+        defer handle.release()
+        defer h_ex.release()
+        defer h_tk.release()
+        defer std.sync.Shared.release_mutex(move table)
+        defer std.sync.Shared.release_mutex(move table_tk)
+
+        // Print readiness line on stdout without ever logging the bearer token.
+        let write_ok = (try std.sys.Stdio.write_out("BIT_CORE_READY host=127.0.0.1 port=$actual_port\n")) is .Ok(())
+        if !write_ok {
+            srv.close()
+            return 1u8
+        }
+
+        provide {
+            BitCoreEx(token, h_ex, table),
+            BitCoreTicker(table_tk, h_tk),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None
+        } {
+            srv.run()?
+        }
+        0u8
+    }
+}

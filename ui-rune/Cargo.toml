@@ -1,0 +1,8 @@
+[package]
+name = "bit-rune-spike"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "a9c429fe8c2e4815d49437b196edeb5909c634c6", default-features = true }

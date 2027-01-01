@@ -35,7 +35,13 @@ pub enum ModelTab {
 pub enum MsgRole {
     User
     Assistant
-    System
+}
+
+@derive(Copy, Eq)
+pub enum CoreStatus {
+    Ready
+    Streaming
+    Stopped
 }
 
 pub struct ChatMessage {
@@ -56,12 +62,16 @@ pub enum Msg {
     SelectModelTab { tab: ModelTab }
     CycleMode
     CycleApproval
+    ToggleGlass
     NewThread
     SelectThread { index: u64 }
     SetDraft { text: str }
     SendDraft
     UseQuickPrompt { text: str }
     ClearDraft
+    StartDemoStream
+    StreamTick
+    StopCore
 }
 
 pub struct AppState {
@@ -69,11 +79,14 @@ pub struct AppState {
     pub model_tab: ModelTab
     pub mode: AppMode
     pub approval: ApprovalMode
+    pub glass_enabled: bool
+    pub core_status: CoreStatus
+    pub stream_step: u64
+    pub streamed_text: str
     pub threads: Vec<ChatThread>
     pub active_thread: u64
     pub next_thread_id: u64
     pub draft: str
-    pub model_name: str
     pub status_line: str
 }
 
@@ -97,9 +110,9 @@ pub fn mode_label(mode: AppMode) -> str {
 
 pub fn mode_description(mode: AppMode) -> str {
     match mode {
-        .Offline => "0 bytes outbound. Local models, workspace, and memory only."
-        .Hybrid => "Local inference plus opt-in cloud routing and web tools."
-        .Cloud => "Cloud BYOK endpoints (OpenAI, Anthropic, Gemini, Ollama, custom)."
+        .Offline => "0 bytes external egress. Local core binds to 127.0.0.1 only."
+        .Hybrid => "Local workspace + PowerShell tools plus opt-in OpenAI-compatible API."
+        .Cloud => "Cloud BYOK endpoint (configured in Phase 1)."
     }
 }
 
@@ -129,12 +142,27 @@ pub fn next_approval(approval: ApprovalMode) -> ApprovalMode {
     }
 }
 
-pub fn model_tab_label(tab: ModelTab) -> str {
-    match tab {
-        .Browse => "Browse"
-        .Installed => "Installed"
-        .Providers => "Providers"
+pub fn core_status_label(st: CoreStatus) -> str {
+    match st {
+        .Ready => "Core Ready"
+        .Streaming => "Streaming"
+        .Stopped => "Stopped"
     }
+}
+
+pub fn demo_tokens() -> Vec<str> {
+    [
+        "BIT ",
+        "Desktop ",
+        "Phase 0 ",
+        "running ",
+        "pure ",
+        "Blood ",
+        "0.0.28 ",
+        "(Windows ",
+        "PowerShell ",
+        "+ DWM Mica)."
+    ]
 }
 
 pub fn is_goal_prompt(text: str) -> bool {
@@ -156,11 +184,11 @@ pub fn make_thread_title(text: str) -> str {
 pub fn AppState.initial() -> AppState {
     let first = ChatThread {
         id: 1
-        title: "Welcome to BIT"
+        title: "Phase 0 Stack Proof"
         messages: [
             ChatMessage {
                 role: .Assistant
-                text: "BIT Desktop is running natively via Blood + Direct3D 12. Mode defaults to Offline (0 bytes outbound). Connect a local GGUF engine or cloud BYOK provider in Models / Settings to start live inference."
+                text: "All-Blood stack pinned to 0.0.28. Glass sidebar uses translucent warm ink over Windows 11 DWM Mica; chat, code, and diffs stay solid. Workspace target: Windows PowerShell + Windows files. Click 'Stream Tokens' to prove live token streaming, or run bit_core.exe to verify authenticated SSE on 127.0.0.1."
                 is_goal: false
             }
         ]
@@ -170,80 +198,109 @@ pub fn AppState.initial() -> AppState {
         model_tab: .Browse
         mode: .Offline
         approval: .Default
+        glass_enabled: true
+        core_status: .Ready
+        stream_step: 0
+        streamed_text: ""
         threads: [first]
         active_thread: 0
         next_thread_id: 2
         draft: ""
-        model_name: "No model loaded"
-        status_line: "Offline · 0 bytes outbound"
+        status_line: "Blood 0.0.28 · 127.0.0.1 · Windows PowerShell"
     }
 }
 
-priv fn make_reply(state: AppState, prompt: str, is_goal: bool) -> str {
-    if is_goal {
-        "Goal queued (preview): \"${prompt}\"\nMode: ${mode_label(state.mode)} · Approval: ${approval_label(state.approval)}\nNo inference backend is attached yet. Wire llama.cpp / BitNet or a cloud provider to execute autonomous /goal plans."
-    } else if state.mode == .Offline {
-        "Offline mode is active (0 bytes outbound). Load a local GGUF / BitNet model in the Models tab to generate responses on-device."
-    } else {
-        "Mode is ${mode_label(state.mode)}, but no provider API key or local endpoint is configured yet. Open Models -> Providers to configure BYOK routing."
-    }
-}
-
-pub fn apply_msg(mut state: AppState, move msg: Msg) {
+pub fn apply_msg(mut state: AppState, move msg: Msg) -> bool {
     match move msg {
-        .SelectTab { tab } => {
-            state.active_tab = tab
-        }
-        .SelectModelTab { tab } => {
-            state.model_tab = tab
-        }
+        .SelectTab { tab } => { state.active_tab = tab; false }
+        .SelectModelTab { tab } => { state.model_tab = tab; false }
         .CycleMode => {
             state.mode = next_mode(state.mode)
-            state.status_line = "${mode_label(state.mode)} · ${approval_label(state.approval)}"
+            state.status_line = "${mode_label(state.mode)} · ${approval_label(state.approval)} · 127.0.0.1"
+            false
         }
         .CycleApproval => {
             state.approval = next_approval(state.approval)
-            state.status_line = "${mode_label(state.mode)} · ${approval_label(state.approval)}"
+            state.status_line = "${mode_label(state.mode)} · ${approval_label(state.approval)} · 127.0.0.1"
+            false
+        }
+        .ToggleGlass => {
+            state.glass_enabled = !state.glass_enabled
+            false
         }
         .NewThread => {
             let id = state.next_thread_id
             state.next_thread_id = id + 1
             state.threads.push(ChatThread {
                 id: id
-                title: "Chat $id"
+                title: "Session $id"
                 messages: []
             })
             state.active_thread = state.threads.len() - 1
             state.active_tab = .Chat
             state.draft = ""
+            false
         }
         .SelectThread { index } => {
             if index < state.threads.len() {
                 state.active_thread = index
                 state.active_tab = .Chat
             }
+            false
         }
-        .SetDraft { text } => {
-            state.draft = text
-        }
+        .SetDraft { text } => { state.draft = text; false }
         .UseQuickPrompt { text } => {
             state.draft = text
             state.active_tab = .Chat
+            false
         }
-        .ClearDraft => {
-            state.draft = ""
+        .ClearDraft => { state.draft = ""; false }
+        .StartDemoStream => {
+            state.core_status = .Streaming
+            state.stream_step = 0
+            state.streamed_text = ""
+            state.active_tab = .Chat
+            true
+        }
+        .StreamTick => {
+            if state.core_status != .Streaming {
+                return false
+            }
+            let toks = demo_tokens()
+            if state.stream_step < toks.len() {
+                state.streamed_text.push(toks[state.stream_step])
+                state.stream_step = state.stream_step + 1
+                if state.stream_step < toks.len() {
+                    return true
+                }
+                state.core_status = .Ready
+                if state.active_thread < state.threads.len() {
+                    state.threads[state.active_thread].messages.push(ChatMessage {
+                        role: .Assistant
+                        text: state.streamed_text.clone()
+                        is_goal: false
+                    })
+                }
+                state.streamed_text = ""
+                return false
+            }
+            state.core_status = .Ready
+            false
+        }
+        .StopCore => {
+            state.core_status = .Stopped
+            state.streamed_text = ""
+            false
         }
         .SendDraft => {
             let trimmed = state.draft.trim().clone()
             if trimmed.is_empty() {
-                return
+                return false
             }
             let goal = is_goal_prompt(trimmed)
-            let reply = make_reply(state, trimmed, goal)
             if state.active_thread < state.threads.len() {
                 let ix = state.active_thread
-                let was_empty = state.threads[ix].messages.is_empty()
-                if was_empty {
+                if state.threads[ix].messages.is_empty() {
                     state.threads[ix].title = make_thread_title(trimmed)
                 }
                 state.threads[ix].messages.push(ChatMessage {
@@ -251,6 +308,11 @@ pub fn apply_msg(mut state: AppState, move msg: Msg) {
                     text: trimmed
                     is_goal: goal
                 })
+                let reply = if goal {
+                    "Goal queued (Phase 0 preview). Phase 1 wires OpenAI-compatible streaming + append-only event log; Phase 2 wires PowerShell + Windows file tools."
+                } else {
+                    "Offline Phase 0 shell received your message. Click 'Stream Tokens' to test token streaming, or proceed to Phase 1 for live model chat."
+                }
                 state.threads[ix].messages.push(ChatMessage {
                     role: .Assistant
                     text: reply
@@ -258,6 +320,7 @@ pub fn apply_msg(mut state: AppState, move msg: Msg) {
                 })
             }
             state.draft = ""
+            false
         }
     }
 }

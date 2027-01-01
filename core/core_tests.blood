@@ -1,0 +1,74 @@
+namespace bit_core
+
+test "hex encodes bytes to lowercase 2-digit pairs" {
+    let raw: Vec<u8> = [0x00u8, 0x0Au8, 0x7Fu8, 0xFFu8]
+    assert bytes_to_hex(raw.view_of()) == "000a7fff"
+}
+
+test "generate_token returns 64 lowercase hex chars" {
+    provide { std.sys.Random.Live } {
+        let t1 = generate_token()?
+        let t2 = generate_token()?
+        assert t1.len() == 64
+        assert t2.len() == 64
+        assert t1 != t2
+    }
+}
+
+test "ct_eq compares strings accurately" {
+    assert ct_eq("abc123", "abc123")
+    assert !ct_eq("abc123", "abc124")
+    assert !ct_eq("abc", "abcd")
+}
+
+test "is_authorized validates Bearer token strictly" {
+    let tok = "deadbeef01234567"
+    assert !is_authorized(.None, tok)
+    assert !is_authorized(.Some(""), tok)
+    assert !is_authorized(.Some("Basic deadbeef01234567"), tok)
+    assert !is_authorized(.Some("Bearer wrong"), tok)
+    assert !is_authorized(.Some("Bearer deadbeef01234567"), "")
+    assert is_authorized(.Some("Bearer deadbeef01234567"), tok)
+    assert is_authorized(.Some("bearer deadbeef01234567"), tok)
+}
+
+test "SSE fake stream formats valid data frames ending in DONE" {
+    let f = format_sse_token("BIT \"hi\"")
+    assert f.starts_with("data: {\"token\":\"BIT \\\"hi\\\"\"}")
+    let (f0, d0) = next_sse_frame(0u64)
+    assert f0.contains("BIT ")
+    assert !d0
+    let (fd, dd) = next_sse_frame(fake_tokens().len())
+    assert fd.ends_with("data: [DONE]\n\n")
+    assert dd
+}
+
+test "StreamTable paces tokens incrementally until DONE" {
+    let t = StreamTable.new()
+    let fid = t.open()
+    let _ = t.has_due(1000u64)
+    let (f0, d0) = t.step(fid)
+    assert f0 is .Some(_)
+    assert !d0
+
+    // Before TOKEN_INTERVAL_MS elapses, next pull waits.
+    let _ = t.has_due(1050u64)
+    let (fw, dw) = t.step(fid)
+    assert fw is .None
+    assert !dw
+
+    // Advance past every token interval through DONE.
+    let now = 1000u64
+    let done_seen = false
+    for _i in 0..fake_tokens().len() {
+        now = now + TOKEN_INTERVAL_MS
+        let _ = t.has_due(now)
+        let (f, d) = t.step(fid)
+        assert f is .Some(_)
+        if d {
+            done_seen = true
+        }
+    }
+    assert done_seen
+    assert t.slots.len() == 0
+}
