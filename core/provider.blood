@@ -14,6 +14,30 @@ pub fn ProviderConfig.empty() -> ProviderConfig {
     }
 }
 
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub args_json: str
+}
+
+pub struct TurnOutcome {
+    pub complete: bool
+    pub reason: str
+    pub content: str
+    pub tool_calls: Vec<ToolCall>
+}
+
+pub fn tool_defs_json() -> str {
+    let s: str = "["
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files and folders inside the project directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative directory path (empty or . for project root).\"}},\"required\":[]}}},")
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 file inside the project directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative file path.\"}},\"required\":[\"path\"]}}},")
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"search_text\",\"description\":\"Search for a substring across files inside the project directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"Optional relative directory or file path.\"}},\"required\":[\"query\"]}}},")
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Create a new file (old_str empty) or replace a unique substring in an existing file inside the project directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_str\":{\"type\":\"string\"},\"new_str\":{\"type\":\"string\"}},\"required\":[\"path\",\"new_str\"]}}},")
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run a PowerShell command in the project directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}")
+    s.push("]")
+    s
+}
+
 pub fn is_loopback_http(url: str) -> bool {
     if !url.starts_with("http://") {
         return false
@@ -39,28 +63,52 @@ pub fn chat_completions_url(base_url: str) -> str {
     "${clean}/chat/completions"
 }
 
-pub fn build_chat_request_body(model: str, messages_json: str) -> str {
-    "{\"model\":\"${escape_json(model)}\",\"stream\":true,\"messages\":$messages_json}"
+pub fn build_chat_request_body(model: str, messages_json: str, include_tools: bool) -> str {
+    if include_tools {
+        "{\"model\":\"${escape_json(model)}\",\"stream\":true,\"messages\":$messages_json,\"tools\":${tool_defs_json()}}"
+    } else {
+        "{\"model\":\"${escape_json(model)}\",\"stream\":true,\"messages\":$messages_json}"
+    }
 }
 
-pub fn stream_openai_chat(
+priv fn merge_tool_delta(mut calls: Vec<ToolCall>, d: ToolCallDelta) {
+    loop {
+        if calls.len() > d.index {
+            break
+        }
+        calls.push(ToolCall { id: "", name: "", args_json: "" })
+    }
+    let ix = d.index
+    if !d.id.is_empty() {
+        calls[ix].id = d.id.clone()
+    }
+    if !d.name.is_empty() {
+        calls[ix].name = d.name.clone()
+    }
+    if !d.args_chunk.is_empty() {
+        calls[ix].args_json.push(d.args_chunk)
+    }
+}
+
+pub fn stream_openai_turn(
     cfg: ProviderConfig,
     messages_json: str,
+    include_tools: bool,
     cancel: std.tasks.CancelToken,
     on_delta: |str| -> (),
-) -> (bool, str)
+) -> TurnOutcome
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
 {
     if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
-        return (false, "error: missing base_url or model")
+        return TurnOutcome { complete: false, reason: "error: missing base_url or model", content: "", tool_calls: [] }
     }
     let url = chat_completions_url(cfg.base_url)
     let is_local_http = is_loopback_http(url)
     if !url.starts_with("https://") && !is_local_http {
-        return (false, "error: remote provider must use https://")
+        return TurnOutcome { complete: false, reason: "error: remote provider must use https://", content: "", tool_calls: [] }
     }
 
-    let body = build_chat_request_body(cfg.model, messages_json)
+    let body = build_chat_request_body(cfg.model, messages_json, include_tools)
     let req0 = http.ClientRequest.post(url)
         .with_json_body(body)
         .with_timeout(http.ClientTimeout { connect_ms: 15_000u64, headers_ms: 30_000u64, idle_ms: 60_000u64, total_ms: 0u64 })
@@ -82,20 +130,22 @@ pub fn stream_openai_chat(
     } catch {
         err => {
             if cancel.is_cancelled() {
-                return (false, "cancelled")
+                return TurnOutcome { complete: false, reason: "cancelled", content: "", tool_calls: [] }
             }
-            return (false, "error: ${std.text.show(err)}")
+            return TurnOutcome { complete: false, reason: "error: ${std.text.show(err)}", content: "", tool_calls: [] }
         }
     }
     if !opened.is_ok() {
         let code = opened.status()
         opened.close()
-        return (false, "error: provider HTTP $code")
+        return TurnOutcome { complete: false, reason: "error: provider HTTP $code", content: "", tool_calls: [] }
     }
 
     let parser = http.SseParser.new()
     let done_ok = false
     let reason = "done"
+    let content: str = ""
+    let calls: Vec<ToolCall> = []
     loop {
         if cancel.is_cancelled() {
             done_ok = false
@@ -136,13 +186,17 @@ pub fn stream_openai_chat(
                 }
                 if extract_openai_delta(d) is .Some(tok) {
                     if !tok.is_empty() {
+                        content.push(tok)
                         on_delta(tok)
                     }
+                }
+                let tdeltas = extract_openai_tool_deltas(d)
+                for ti in 0..tdeltas.len() {
+                    merge_tool_delta(mut calls, tdeltas[ti])
                 }
             }
         }
     }
-    // Always close the underlying HTTP/TLS socket immediately on exit or cancel.
     opened.close()
-    (done_ok, reason)
+    TurnOutcome { complete: done_ok, reason: reason, content: content, tool_calls: calls }
 }

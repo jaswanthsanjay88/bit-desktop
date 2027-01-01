@@ -4,6 +4,8 @@ namespace bit_core
 pub enum StoredRole {
     User
     Assistant
+    ToolCall
+    ToolResult
 }
 
 @derive(Copy, Eq)
@@ -18,6 +20,9 @@ pub struct StoredMessage {
     pub text: str
     pub status: MsgStatus
     pub reason: str
+    pub tool_call_id: str
+    pub tool_name: str
+    pub tool_args: str
 }
 
 pub struct StoredSession {
@@ -36,6 +41,8 @@ pub fn role_str(r: StoredRole) -> str {
     match r {
         .User => "user"
         .Assistant => "assistant"
+        .ToolCall => "tool_call"
+        .ToolResult => "tool_result"
     }
 }
 
@@ -101,11 +108,8 @@ pub fn apply_event_line(mut store: SessionStore, line: str) {
             }
         }
         store.sessions[six].messages.push(StoredMessage {
-            id: mid
-            role: .User
-            text: text
-            status: .Complete
-            reason: "done"
+            id: mid, role: .User, text: text, status: .Complete, reason: "done",
+            tool_call_id: "", tool_name: "", tool_args: ""
         })
         return
     }
@@ -122,11 +126,8 @@ pub fn apply_event_line(mut store: SessionStore, line: str) {
         }
         // Start marked incomplete until assistant_end confirms completion.
         store.sessions[six].messages.push(StoredMessage {
-            id: mid
-            role: .Assistant
-            text: ""
-            status: .Incomplete
-            reason: "interrupted"
+            id: mid, role: .Assistant, text: "", status: .Incomplete, reason: "interrupted",
+            tool_call_id: "", tool_name: "", tool_args: ""
         })
         return
     }
@@ -148,6 +149,36 @@ pub fn apply_event_line(mut store: SessionStore, line: str) {
         let .Some(mix) = find_message_idx(store.sessions[six].messages.view_of(), mid) else { return }
         store.sessions[six].messages[mix].status = if st == "complete" { .Complete } else { .Incomplete }
         store.sessions[six].messages[mix].reason = reason
+        return
+    }
+    if ev_type == "tool_call" {
+        let .Some(sid) = json_str_field(trimmed, "session") else { return }
+        let .Some(mid) = json_str_field(trimmed, "id") else { return }
+        let call_id = json_str_field(trimmed, "call_id") ?? mid.clone()
+        let name = json_str_field(trimmed, "name") ?? ""
+        let args = json_str_field(trimmed, "args") ?? "{}"
+        store.next_msg_num = store.next_msg_num + 1u64
+        let .Some(six) = find_session_idx(store.sessions.view_of(), sid) else { return }
+        store.sessions[six].messages.push(StoredMessage {
+            id: mid, role: .ToolCall, text: name.clone(), status: .Complete, reason: "called",
+            tool_call_id: call_id, tool_name: name, tool_args: args
+        })
+        return
+    }
+    if ev_type == "tool_result" {
+        let .Some(sid) = json_str_field(trimmed, "session") else { return }
+        let .Some(mid) = json_str_field(trimmed, "id") else { return }
+        let call_id = json_str_field(trimmed, "call_id") ?? ""
+        let name = json_str_field(trimmed, "name") ?? ""
+        let status = json_str_field(trimmed, "status") ?? "ok"
+        let content = json_str_field(trimmed, "content") ?? ""
+        store.next_msg_num = store.next_msg_num + 1u64
+        let .Some(six) = find_session_idx(store.sessions.view_of(), sid) else { return }
+        let ms = if status == "ok" { MsgStatus.Complete } else { MsgStatus.Incomplete }
+        store.sessions[six].messages.push(StoredMessage {
+            id: mid, role: .ToolResult, text: content, status: ms, reason: status,
+            tool_call_id: call_id, tool_name: name, tool_args: ""
+        })
     }
 }
 
@@ -220,6 +251,37 @@ pub fn SessionStore.append_assistant_end(mut store: SessionStore, sid: str, mid:
     apply_event_line(mut store, line)
 }
 
+pub struct ToolCallRec {
+    pub sid: str
+    pub call_id: str
+    pub name: str
+    pub args_json: str
+}
+
+pub struct ToolResultRec {
+    pub sid: str
+    pub call_id: str
+    pub name: str
+    pub status: str
+    pub content: str
+}
+
+pub fn SessionStore.append_tool_call(mut store: SessionStore, rec: ToolCallRec) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mid = "t${store.next_msg_num}"
+    let line = "{\"type\":\"tool_call\",\"session\":\"${escape_json(rec.sid)}\",\"id\":\"$mid\",\"call_id\":\"${escape_json(rec.call_id)}\",\"name\":\"${escape_json(rec.name)}\",\"args\":\"${escape_json(rec.args_json)}\"}"
+    append_raw_line(store.path, line)?
+    apply_event_line(mut store, line)
+    mid
+}
+
+pub fn SessionStore.append_tool_result(mut store: SessionStore, rec: ToolResultRec) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mid = "tr${store.next_msg_num}"
+    let line = "{\"type\":\"tool_result\",\"session\":\"${escape_json(rec.sid)}\",\"id\":\"$mid\",\"call_id\":\"${escape_json(rec.call_id)}\",\"name\":\"${escape_json(rec.name)}\",\"status\":\"${escape_json(rec.status)}\",\"content\":\"${escape_json(rec.content)}\"}"
+    append_raw_line(store.path, line)?
+    apply_event_line(mut store, line)
+    mid
+}
+
 pub fn SessionStore.build_messages_json(store: SessionStore, sid: str) -> str {
     let out: str = "["
     let .Some(six) = find_session_idx(store.sessions.view_of(), sid) else {
@@ -229,15 +291,26 @@ pub fn SessionStore.build_messages_json(store: SessionStore, sid: str) -> str {
     let msgs = store.sessions[six].messages.view_of()
     for i in 0..msgs.len() {
         let m = msgs[i]
-        // Include completed messages and partial interrupted replies with context preserved.
         if m.role == .Assistant && m.text.is_empty() {
             continue
         }
-        if !first {
-            out.push(",")
+        if m.role == .User {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"role\":\"user\",\"content\":\"${escape_json(m.text)}\"}")
+        } else if m.role == .Assistant {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"role\":\"assistant\",\"content\":\"${escape_json(m.text)}\"}")
+        } else if m.role == .ToolCall {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"${escape_json(m.tool_call_id)}\",\"type\":\"function\",\"function\":{\"name\":\"${escape_json(m.tool_name)}\",\"arguments\":\"${escape_json(m.tool_args)}\"}}]}")
+        } else if m.role == .ToolResult {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"role\":\"tool\",\"tool_call_id\":\"${escape_json(m.tool_call_id)}\",\"content\":\"${escape_json(m.text)}\"}")
         }
-        first = false
-        out.push("{\"role\":\"${role_str(m.role)}\",\"content\":\"${escape_json(m.text)}\"}")
     }
     out.push("]")
     out
@@ -252,7 +325,7 @@ pub fn SessionStore.to_sessions_json(store: SessionStore) -> str {
         for mi in 0..s.messages.len() {
             if mi > 0 { out.push(",") }
             let m = s.messages[mi]
-            out.push("{\"id\":\"${escape_json(m.id)}\",\"role\":\"${role_str(m.role)}\",\"text\":\"${escape_json(m.text)}\",\"status\":\"${status_str(m.status)}\",\"reason\":\"${escape_json(m.reason)}\"}")
+            out.push("{\"id\":\"${escape_json(m.id)}\",\"role\":\"${role_str(m.role)}\",\"text\":\"${escape_json(m.text)}\",\"status\":\"${status_str(m.status)}\",\"reason\":\"${escape_json(m.reason)}\",\"tool_name\":\"${escape_json(m.tool_name)}\"}")
         }
         out.push("]}")
     }

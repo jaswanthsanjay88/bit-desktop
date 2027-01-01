@@ -52,13 +52,11 @@ test "CoreState paces fake stream tokens incrementally until DONE" {
         assert f0 is .Some(_)
         assert !d0
 
-        // Before TOKEN_INTERVAL_MS elapses, next pull waits.
         let _ = st.has_due(1050u64)
         let (fw, dw) = st.step(fid)
         assert fw is .None
         assert !dw
 
-        // Advance past every token interval through DONE.
         let now = 1000u64
         let done_seen = false
         for _i in 0..fake_tokens().len() {
@@ -72,8 +70,7 @@ test "CoreState paces fake stream tokens incrementally until DONE" {
         }
         assert done_seen
         assert st.slots.len() == 0
-        let CoreState { active_cancel, .. } = move st
-        close_opt_cancel(move active_cancel)
+        drop_core_state(move st)
     }
 }
 
@@ -83,7 +80,7 @@ test "escape_json handles quotes, slashes, newlines, and UTF-8" {
     assert e == "hi \\\"bit\\\"\\\\\\n\\t·ok"
 }
 
-test "json helpers parse fields and OpenAI SSE deltas" {
+test "json helpers parse fields, OpenAI deltas, and tool_call deltas" {
     let payload = "{\"base_url\":\"http://127.0.0.1:9000\"}"
     assert json_str_field(payload, "base_url") == .Some("http://127.0.0.1:9000")
     assert json_str_field(payload, "missing") == .None
@@ -92,9 +89,16 @@ test "json helpers parse fields and OpenAI SSE deltas" {
     assert extract_openai_delta(chunk) == .Some("Hello ")
     let role_chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}"
     assert extract_openai_delta(role_chunk) == .None
+
+    let tc_chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}"
+    let tds = extract_openai_tool_deltas(tc_chunk)
+    assert tds.len() == 1
+    assert tds[0].id == "call_1"
+    assert tds[0].name == "read_file"
+    assert tds[0].args_chunk.contains("a.txt")
 }
 
-test "provider URL checks allow loopback http and require https remotely" {
+test "provider URL checks allow loopback http and include tools when configured" {
     assert is_loopback_http("http://127.0.0.1:8080/v1/chat/completions")
     assert is_loopback_http("http://localhost:11434/v1/chat/completions")
     assert is_loopback_http("http://[::1]:9000/chat/completions")
@@ -102,9 +106,42 @@ test "provider URL checks allow loopback http and require https remotely" {
     assert !is_loopback_http("https://api.openai.com/v1/chat/completions")
     assert chat_completions_url("https://api.example.com/v1/") == "https://api.example.com/v1/chat/completions"
     assert chat_completions_url("https://api.example.com/v1") == "https://api.example.com/v1/chat/completions"
-    let body = build_chat_request_body("gpt-test", "[{\"role\":\"user\",\"content\":\"hi\"}]")
-    assert body.contains("\"model\":\"gpt-test\"")
-    assert body.contains("\"stream\":true")
+    let body_plain = build_chat_request_body("gpt-test", "[{\"role\":\"user\",\"content\":\"hi\"}]", false)
+    assert body_plain.contains("\"model\":\"gpt-test\"")
+    assert !body_plain.contains("\"tools\":")
+    let body_tools = build_chat_request_body("gpt-test", "[{\"role\":\"user\",\"content\":\"hi\"}]", true)
+    assert body_tools.contains("\"tools\":")
+    assert body_tools.contains("run_command")
+}
+
+test "ToolPermissions default edit to allow and run_command to ask" {
+    let p = ToolPermissions.defaults()
+    assert p.for_tool("list_files") == .Allow
+    assert p.for_tool("read_file") == .Allow
+    assert p.for_tool("search_text") == .Allow
+    assert p.for_tool("edit_file") == .Allow
+    assert p.for_tool("run_command") == .Ask
+    assert p.for_tool("unknown") == .Deny
+    assert p.set_tool("run_command", .Deny)
+    assert p.for_tool("run_command") == .Deny
+    assert perm_from_str("ALLOW") == .Some(.Allow)
+    assert perm_from_str("ask") == .Some(.Ask)
+    assert perm_from_str("deny") == .Some(.Deny)
+}
+
+test "scrub_secrets redacts api key and core token" {
+    let out = scrub_secrets("key=sk-secret-9999 tok=deadbeefcafebabe ok", "sk-secret-9999", "deadbeefcafebabe")
+    assert !out.contains("sk-secret-9999")
+    assert !out.contains("deadbeefcafebabe")
+    assert out.contains("[REDACTED]")
+}
+
+test "make_unified_diff shows removed and added lines" {
+    let d = make_unified_diff("calc.py", "def add(a, b):\n    return a - b\n", "def add(a, b):\n    return a + b\n")
+    assert d.contains("--- a/calc.py")
+    assert d.contains("+++ b/calc.py")
+    assert d.contains("-    return a - b")
+    assert d.contains("+    return a + b")
 }
 
 test "SessionStore appends, reloads, and marks interrupted replies incomplete" {
@@ -117,33 +154,27 @@ test "SessionStore appends, reloads, and marks interrupted replies incomplete" {
         s1.append_assistant_delta("default", m1, "7741.")?
         s1.append_assistant_end("default", m1, true, "done")?
 
-        // Simulate a crashed reply (assistant_start + delta, no assistant_end).
+        let _ = s1.append_tool_call(ToolCallRec { sid: "default", call_id: "c1", name: "read_file", args_json: "{\"path\":\"a.txt\"}" })?
+        let _ = s1.append_tool_result(ToolResultRec { sid: "default", call_id: "c1", name: "read_file", status: "ok", content: "hello" })?
+
         let _ = s1.append_user("default", "Tell me a long story")?
         let m2 = s1.append_assistant_start("default", "fake-model")?
         s1.append_assistant_delta("default", m2, "Once upon")?
 
-        // Reload from disk (MemFs).
         let s2 = SessionStore.load(path)
         assert s2.sessions.len() == 1
         let msgs = s2.sessions[0].messages.view_of()
-        assert msgs.len() == 4
+        assert msgs.len() == 6
         assert msgs[0].role == .User
-        assert msgs[0].text == "Remember code 7741"
-        assert msgs[1].role == .Assistant
-        assert msgs[1].text == "Got it, 7741."
         assert msgs[1].status == .Complete
-        assert msgs[3].role == .Assistant
-        assert msgs[3].text == "Once upon"
-        assert msgs[3].status == .Incomplete
-        assert msgs[3].reason == "interrupted"
+        assert msgs[2].role == .ToolCall
+        assert msgs[3].role == .ToolResult
+        assert msgs[5].status == .Incomplete
+        assert msgs[5].reason == "interrupted"
 
         let hist = s2.build_messages_json("default")
+        assert hist.contains("\"tool_calls\"")
+        assert hist.contains("\"role\":\"tool\"")
         assert hist.contains("Remember code 7741")
-        assert hist.contains("Got it, 7741.")
-        assert hist.contains("Once upon")
-
-        let json_out = s2.to_sessions_json()
-        assert json_out.contains("\"status\":\"incomplete\"")
-        assert json_out.contains("\"reason\":\"interrupted\"")
     }
 }

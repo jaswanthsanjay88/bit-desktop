@@ -1,5 +1,12 @@
 namespace bit_core
 
+pub struct ToolCallDelta {
+    pub index: u64
+    pub id: str
+    pub name: str
+    pub args_chunk: str
+}
+
 pub fn escape_json(s: str) -> str {
     let w = std.json.Writer.new()
     w.str(s)
@@ -17,6 +24,18 @@ pub fn json_str_field(src: str, key: str) -> Option<str> {
     (try f.as_str()).ok()
 }
 
+pub fn json_bool_field(src: str, key: str) -> Option<bool> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(src).view_of())
+    let f = (try cur.field(key)).ok()?
+    (try f.as_bool()).ok()
+}
+
+pub fn json_u64_field(src: str, key: str) -> Option<u64> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(src).view_of())
+    let f = (try cur.field(key)).ok()?
+    (try f.as_u64()).ok()
+}
+
 pub fn extract_openai_delta(data: str) -> Option<str> {
     let cur = std.json.Cursor.new(std.bytes.of_str(data).view_of())
     let choices = (try cur.field("choices")).ok()?
@@ -24,4 +43,50 @@ pub fn extract_openai_delta(data: str) -> Option<str> {
     let delta = (try first.field("delta")).ok()?
     let content = (try delta.field("content")).ok()?
     (try content.as_str()).ok()
+}
+
+pub fn extract_openai_tool_deltas(data: str) -> Vec<ToolCallDelta> {
+    let out: Vec<ToolCallDelta> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+    let choices = match (try cur.field("choices")) {
+        .Ok(c) => c
+        .Err(_) => return out
+    }
+    let first = match (try choices.index(0u64)) {
+        .Ok(f) => f
+        .Err(_) => return out
+    }
+    let delta = match (try first.field("delta")) {
+        .Ok(d) => d
+        .Err(_) => return out
+    }
+    let tcs = match (try delta.field("tool_calls")) {
+        .Ok(t) => t
+        .Err(_) => return out
+    }
+    let i: u64 = 0u64
+    loop {
+        let item = match (try tcs.index(i)) {
+            .Ok(it) => it
+            .Err(_) => break
+        }
+        let idx = ((try item.field("index")).ok().map({ move f => (try f.as_u64()).ok() ?? i })) ?? i
+        let id = match (try item.field("id")) {
+            .Ok(f) => (try f.as_str()).ok() ?? ""
+            .Err(_) => ""
+        }
+        let name = ""
+        let args_chunk = ""
+        if (try item.field("function")) is .Ok(fn_obj) {
+            if (try fn_obj.field("name")) is .Ok(nf) {
+                name = (try nf.as_str()).ok() ?? ""
+            }
+            if (try fn_obj.field("arguments")) is .Ok(af) {
+                args_chunk = (try af.as_str()).ok() ?? ""
+            }
+        }
+        out.push(ToolCallDelta { index: idx, id: id, name: name, args_chunk: args_chunk })
+        i = i + 1u64
+    }
+    out
 }

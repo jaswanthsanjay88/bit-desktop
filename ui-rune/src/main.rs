@@ -3,8 +3,9 @@
 //! Spawns `bit_core.exe` inside a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
 //! with a 32-byte OS CSPRNG bearer token (`BCryptGenRandom`), stores the provider API key
 //! exclusively in Windows Credential Manager (`cred.rs`), talks to `bit_core` over `127.0.0.1`
-//! with incremental SSE streaming + real Cancel, and renders a floating liquid-glass sidebar
-//! matching Android `E:\bit` (`BitGlassStyle.kt`, `GlassSurface.kt`, `Color.kt`, `Shape.kt`).
+//! with incremental SSE streaming, tool calling, approval prompts (exact command / diff),
+//! per-tool permissions, real Cancel, and a floating liquid-glass sidebar matching Android
+//! `E:\bit` (`BitGlassStyle.kt`, `GlassSurface.kt`, `Color.kt`, `Shape.kt`).
 
 mod cred;
 mod json_lite;
@@ -45,7 +46,7 @@ const DANGER: u32 = 0xD96B5C;
 // Exact Android glass tokens from BitGlassStyle.kt, GlassSurface.kt (LiquidGlassTokens), Shape.kt.
 const GLASS_BLUR_SIGMA: f32 = 24.0;      // LiquidGlassTokens.SheetBlurRadius = 24.dp
 const GLASS_TINT_ALPHA: u8 = 0x14;       // LiquidGlassTokens.TintAlphaDark = 0.08f (20/255)
-const GLASS_FALLBACK_ALPHA: f32 = 1.0;   // 100% opaque solid fallback (Phase 1 requirement)
+const GLASS_FALLBACK_ALPHA: f32 = 1.0;   // 100% opaque solid fallback
 const GLASS_RIM_TOP_ALPHA: u8 = 0x2E;    // LiquidGlassTokens.RimHighlightAlphaStart = 0.18f
 const GLASS_RIM_BOT_ALPHA: u8 = 0x0D;    // LiquidGlassTokens.RimHighlightAlphaEnd = 0.05f
 const GLASS_EDGE_ALPHA: u8 = 0x26;       // BitGlassStyle.glassEdge = Color(0x26FFFFFF)
@@ -204,7 +205,7 @@ mod win {
     }
 }
 
-// ── Non-secret UI prefs (base_url, model only — NEVER the API key) ──────────────────────────
+// ── Non-secret UI prefs (base_url, model, project_root — NEVER the API key) ─────────────────
 
 fn prefs_path() -> PathBuf {
     let dir = std::env::var_os("BIT_DATA_DIR")
@@ -214,27 +215,29 @@ fn prefs_path() -> PathBuf {
     dir.join("ui_settings.json")
 }
 
-fn load_prefs() -> (String, String) {
+fn load_prefs() -> (String, String, String) {
     let Ok(raw) = fs::read_to_string(prefs_path()) else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), String::new());
     };
     let Some(v) = parse_json(&raw) else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), String::new());
     };
     let base = v.get("base_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let model = v.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    (base, model)
+    let project = v.get("project_root").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    (base, model, project)
 }
 
-fn save_prefs(base_url: &str, model: &str) -> Result<(), String> {
+fn save_prefs(base_url: &str, model: &str, project_root: &str) -> Result<(), String> {
     let path = prefs_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
     }
     let body = format!(
-        "{{\"base_url\":\"{}\",\"model\":\"{}\"}}",
+        "{{\"base_url\":\"{}\",\"model\":\"{}\",\"project_root\":\"{}\"}}",
         escape_json(base_url),
-        escape_json(model)
+        escape_json(model),
+        escape_json(project_root)
     );
     fs::write(&path, body).map_err(|e| format!("write settings: {e}"))
 }
@@ -315,6 +318,74 @@ struct ChatMsg {
     text: String,
     incomplete: bool,
     reason: String,
+    tool_name: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingApprovalUi {
+    id: String,
+    tool: String,
+    summary: String,
+    detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermMode {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl PermMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            PermMode::Allow => "allow",
+            PermMode::Ask => "ask",
+            PermMode::Deny => "deny",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            PermMode::Allow => PermMode::Ask,
+            PermMode::Ask => PermMode::Deny,
+            PermMode::Deny => PermMode::Allow,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PermsUi {
+    list: PermMode,
+    read: PermMode,
+    search: PermMode,
+    edit: PermMode,
+    run_command: PermMode,
+}
+
+impl Default for PermsUi {
+    fn default() -> Self {
+        Self {
+            list: PermMode::Allow,
+            read: PermMode::Allow,
+            search: PermMode::Allow,
+            edit: PermMode::Allow,
+            run_command: PermMode::Ask,
+        }
+    }
+}
+
+impl PermsUi {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"list\":\"{}\",\"read\":\"{}\",\"search\":\"{}\",\"edit\":\"{}\",\"run_command\":\"{}\"}}",
+            self.list.as_str(),
+            self.read.as_str(),
+            self.search.as_str(),
+            self.edit.as_str(),
+            self.run_command.as_str(),
+        )
+    }
 }
 
 fn parse_sessions(body: &str, session_id: &str) -> Vec<ChatMsg> {
@@ -334,17 +405,22 @@ fn parse_sessions(body: &str, session_id: &str) -> Vec<ChatMsg> {
         return Vec::new();
     };
     msgs.iter()
-        .map(|m| {
+        .filter_map(|m| {
             let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("assistant").to_string();
+            if role == "tool_call" {
+                return None;
+            }
             let text = m.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
             let st = m.get("status").and_then(|s| s.as_str()).unwrap_or("complete");
             let reason = m.get("reason").and_then(|r| r.as_str()).unwrap_or("done").to_string();
-            ChatMsg {
+            let tool_name = m.get("tool_name").and_then(|r| r.as_str()).unwrap_or("").to_string();
+            Some(ChatMsg {
                 role,
                 text,
                 incomplete: st != "complete",
                 reason,
-            }
+                tool_name,
+            })
         })
         .collect()
 }
@@ -358,10 +434,21 @@ enum Tab {
 }
 
 enum CoreEvent {
-    Ready { conn: CoreConn, has_key: bool, history: Vec<ChatMsg>, config_note: String },
+    Ready {
+        conn: CoreConn,
+        has_key: bool,
+        history: Vec<ChatMsg>,
+        config_note: String,
+        project_root: String,
+    },
     Delta(String),
+    ToolStart { name: String },
+    ToolEnd { name: String, status: String },
+    ApprovalRequired(PendingApprovalUi),
+    ApprovalResolved(String),
     ChatDone { complete: bool, reason: String },
     ConfigApplied { has_key: bool, note: String },
+    ProjectApplied { root: String, note: String },
     Error(String),
 }
 
@@ -371,12 +458,16 @@ struct State {
     status: String,
     port: Option<u16>,
     has_key: bool,
+    project_root: String,
+    perms: PermsUi,
+    pending_approval: Option<PendingApprovalUi>,
     settings_note: String,
     messages: Vec<ChatMsg>,
     composer: TextEdit,
     base_url_input: TextEdit,
     model_input: TextEdit,
     api_key_input: TextEdit,
+    project_input: TextEdit,
     conn: Option<CoreConn>,
     rx: Option<Receiver<CoreEvent>>,
     waker: Option<Waker>,
@@ -386,19 +477,23 @@ struct State {
 
 impl Default for State {
     fn default() -> Self {
-        let (base_url, model) = load_prefs();
+        let (base_url, model, project_root) = load_prefs();
         Self {
             tab: Tab::Chat,
             glass: true,
             status: "Starting bit_core...".to_string(),
             port: None,
             has_key: false,
+            project_root: project_root.clone(),
+            perms: PermsUi::default(),
+            pending_approval: None,
             settings_note: "API key is stored only in Windows Credential Manager.".to_string(),
             messages: Vec::new(),
             composer: TextEdit::new(""),
             base_url_input: TextEdit::new(&base_url),
             model_input: TextEdit::new(&model),
             api_key_input: TextEdit::new(""),
+            project_input: TextEdit::new(&project_root),
             conn: None,
             rx: None,
             waker: None,
@@ -409,23 +504,17 @@ impl Default for State {
 }
 
 fn find_core_exe() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        let candidates = [
-            exe.parent().map(|p| p.join("bit_core.exe")),
-            exe.parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .map(|p| p.join("bit_core.exe")),
-        ];
-        for c in candidates.into_iter().flatten() {
-            if c.exists() {
-                return Some(c);
-            }
+    // Explicit development override only.
+    if let Some(p) = std::env::var_os("BIT_CORE_EXE") {
+        let path = PathBuf::from(p);
+        if path.exists() {
+            return Some(path);
         }
     }
-    let fallback = PathBuf::from(r"D:\Bit-Desktop\bit_core.exe");
-    fallback.exists().then_some(fallback)
+    // Production: look strictly next to this executable.
+    let exe = std::env::current_exe().ok()?;
+    let beside = exe.parent()?.join("bit_core.exe");
+    beside.exists().then_some(beside)
 }
 
 fn push_config_to_core(port: u16, token: &str, base_url: &str, model: &str, api_key: Option<&str>) -> Result<bool, String> {
@@ -452,6 +541,17 @@ fn push_config_to_core(port: u16, token: &str, base_url: &str, model: &str, api_
     Ok(has_key)
 }
 
+fn push_project_to_core(port: u16, token: &str, project_root: &str) -> Result<String, String> {
+    let body = format!("{{\"project_root\":\"{}\"}}", escape_json(project_root));
+    let (status, resp) = core_request(port, token, "POST", "/project", &body)?;
+    if status != 200 {
+        return Err(format!("POST /project HTTP {status}: {resp}"));
+    }
+    Ok(parse_json(&resp)
+        .and_then(|v| v.get("project_root").and_then(|s| s.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default())
+}
+
 fn setup(s: &mut State, waker: Waker) {
     s.waker = Some(waker.clone());
     if s.headless_scene {
@@ -459,7 +559,7 @@ fn setup(s: &mut State, waker: Waker) {
     }
     let (tx, rx) = mpsc::channel::<CoreEvent>();
     s.rx = Some(rx);
-    let (saved_base, saved_model) = load_prefs();
+    let (saved_base, saved_model, saved_project) = load_prefs();
 
     thread::spawn(move || {
         let Some(exe) = find_core_exe() else {
@@ -483,12 +583,18 @@ fn setup(s: &mut State, waker: Waker) {
                 return;
             }
         };
-        let mut child = match Command::new(&exe)
-            .env("BIT_CORE_TOKEN", &token)
+        // Strip common secret/API-key vars before spawning bit_core so tools never inherit them.
+        let mut cmd = Command::new(&exe);
+        cmd.env("BIT_CORE_TOKEN", &token)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        for (k, _) in std::env::vars() {
+            let up = k.to_ascii_uppercase();
+            if up.contains("API_KEY") || up.contains("SECRET_KEY") || up.contains("ACCESS_TOKEN") {
+                cmd.env_remove(&k);
+            }
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let _ = tx.send(CoreEvent::Error(format!("spawn {}: {e}", exe.display())));
@@ -529,20 +635,19 @@ fn setup(s: &mut State, waker: Waker) {
             child: Arc::new(Mutex::new(Some(child))),
         };
 
-        // Explicit test hook to verify Windows Job Object kills bit_core on process crash.
         if std::env::var_os("BIT_RUNE_CRASH_AFTER_READY").is_some() {
             let _ = tx.send(CoreEvent::Ready {
                 conn,
                 has_key: false,
                 history: Vec::new(),
                 config_note: String::new(),
+                project_root: String::new(),
             });
             waker();
             thread::sleep(Duration::from_millis(300));
             std::process::abort();
         }
 
-        // Load API key from Windows Credential Manager (never from files or CLI args).
         let (has_key, config_note) = match cred::load_api_key() {
             Ok(key_opt) => {
                 let present = key_opt.as_deref().is_some_and(|k| !k.is_empty());
@@ -552,19 +657,24 @@ fn setup(s: &mut State, waker: Waker) {
                         Err(e) => (present, format!("Config sync warning: {e}")),
                     }
                 } else {
-                    (false, "Configure Base URL, Model, and API Key in Settings.".into())
+                    (false, "Configure Base URL, Model, API Key, and Project Folder in Settings.".into())
                 }
             }
             Err(e) => (false, format!("Credential Manager error: {e}")),
         };
 
-        // Reload persisted chat history from core's append-only JSONL event log.
+        let active_project = if !saved_project.is_empty() {
+            push_project_to_core(port, &token, &saved_project).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         let history = match core_request(port, &token, "GET", "/sessions", "") {
             Ok((200, body)) => parse_sessions(&body, SESSION_ID),
             _ => Vec::new(),
         };
 
-        let _ = tx.send(CoreEvent::Ready { conn, has_key, history, config_note });
+        let _ = tx.send(CoreEvent::Ready { conn, has_key, history, config_note, project_root: active_project });
         waker();
     });
 }
@@ -580,27 +690,66 @@ fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
     for ev in events {
         changed = true;
         match ev {
-            CoreEvent::Ready { conn, has_key, history, config_note } => {
+            CoreEvent::Ready { conn, has_key, history, config_note, project_root } => {
                 s.port = Some(conn.port);
                 s.has_key = has_key;
                 s.settings_note = config_note;
+                s.project_root = project_root;
                 let count = history.len();
                 s.messages = history;
-                s.status = format!(
-                    "Ready · 127.0.0.1:{} · {count} messages loaded",
-                    conn.port
-                );
+                s.status = format!("Ready · 127.0.0.1:{} · {count} messages loaded", conn.port);
                 s.conn = Some(conn);
             }
             CoreEvent::Delta(tok) => {
                 if let Some(last) = s.messages.last_mut() {
                     if last.role == "assistant" {
                         last.text.push_str(&tok);
+                        continue;
                     }
+                }
+                s.messages.push(ChatMsg {
+                    role: "assistant".into(),
+                    text: tok,
+                    incomplete: false,
+                    reason: "streaming".into(),
+                    tool_name: String::new(),
+                });
+            }
+            CoreEvent::ToolStart { name } => {
+                s.messages.push(ChatMsg {
+                    role: "tool_result".into(),
+                    text: String::new(),
+                    incomplete: false,
+                    reason: "running".into(),
+                    tool_name: name,
+                });
+            }
+            CoreEvent::ToolEnd { name, status } => {
+                if let Some(last) = s.messages.iter_mut().rev().find(|m| m.role == "tool_result" && m.tool_name == name && m.reason == "running") {
+                    last.reason = status.clone();
+                    last.incomplete = status != "ok";
+                } else {
+                    s.messages.push(ChatMsg {
+                        role: "tool_result".into(),
+                        text: String::new(),
+                        incomplete: status != "ok",
+                        reason: status,
+                        tool_name: name,
+                    });
+                }
+            }
+            CoreEvent::ApprovalRequired(a) => {
+                s.status = format!("Approval required: {} (no reply = deny)", a.tool);
+                s.pending_approval = Some(a);
+            }
+            CoreEvent::ApprovalResolved(aid) => {
+                if s.pending_approval.as_ref().is_some_and(|p| p.id == aid) {
+                    s.pending_approval = None;
                 }
             }
             CoreEvent::ChatDone { complete, reason } => {
                 s.is_streaming = false;
+                s.pending_approval = None;
                 if let Some(last) = s.messages.last_mut() {
                     if last.role == "assistant" {
                         last.incomplete = !complete;
@@ -615,6 +764,10 @@ fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
             }
             CoreEvent::ConfigApplied { has_key, note } => {
                 s.has_key = has_key;
+                s.settings_note = note;
+            }
+            CoreEvent::ProjectApplied { root, note } => {
+                s.project_root = root;
                 s.settings_note = note;
             }
             CoreEvent::Error(e) => {
@@ -641,15 +794,10 @@ fn send_chat(s: &mut State) {
         text: prompt.clone(),
         incomplete: false,
         reason: "done".to_string(),
-    });
-    s.messages.push(ChatMsg {
-        role: "assistant".to_string(),
-        text: String::new(),
-        incomplete: false,
-        reason: "streaming".to_string(),
+        tool_name: String::new(),
     });
     s.is_streaming = true;
-    s.status = "Streaming from provider via bit_core...".to_string();
+    s.status = "Running agent turn via bit_core...".to_string();
 
     let (tx, rx) = mpsc::channel::<CoreEvent>();
     s.rx = Some(rx);
@@ -658,7 +806,7 @@ fn send_chat(s: &mut State) {
         let res = (|| -> Result<(bool, String), String> {
             let mut stream = TcpStream::connect(("127.0.0.1", conn.port))
                 .map_err(|e| format!("connect: {e}"))?;
-            stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+            stream.set_read_timeout(Some(Duration::from_secs(180))).ok();
             let body = format!(
                 "{{\"session\":\"{}\",\"message\":\"{}\"}}",
                 escape_json(SESSION_ID),
@@ -706,6 +854,36 @@ fn send_chat(s: &mut State) {
                         } else if let Some(tok) = v.get("token").and_then(|t| t.as_str()) {
                             let _ = tx.send(CoreEvent::Delta(tok.to_string()));
                             waker();
+                        } else if let Some(ev_type) = v.get("type").and_then(|t| t.as_str()) {
+                            match ev_type {
+                                "tool_start" => {
+                                    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("tool").to_string();
+                                    let _ = tx.send(CoreEvent::ToolStart { name });
+                                    waker();
+                                }
+                                "tool_end" => {
+                                    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("tool").to_string();
+                                    let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("error").to_string();
+                                    let _ = tx.send(CoreEvent::ToolEnd { name, status });
+                                    waker();
+                                }
+                                "approval_required" => {
+                                    let a = PendingApprovalUi {
+                                        id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                        tool: v.get("tool").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                        summary: v.get("summary").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                        detail: v.get("detail").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                    };
+                                    let _ = tx.send(CoreEvent::ApprovalRequired(a));
+                                    waker();
+                                }
+                                "approval_resolved" => {
+                                    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    let _ = tx.send(CoreEvent::ApprovalResolved(id));
+                                    waker();
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -725,24 +903,47 @@ fn send_chat(s: &mut State) {
     });
 }
 
+fn respond_approval(s: &mut State, allow: bool) {
+    let (Some(a), Some(conn)) = (s.pending_approval.take(), s.conn.clone()) else {
+        return;
+    };
+    let aid = a.id;
+    s.status = if allow { "Approved tool call...".into() } else { "Denied tool call.".into() };
+    thread::spawn(move || {
+        let body = format!("{{\"id\":\"{}\",\"allow\":{}}}", escape_json(&aid), allow);
+        let _ = core_request(conn.port, &conn.token, "POST", "/approve", &body);
+    });
+}
+
 fn cancel_chat(s: &mut State) {
     let Some(conn) = s.conn.clone() else {
         return;
     };
-    s.status = "Cancelling upstream request...".to_string();
+    s.pending_approval = None;
+    s.status = "Cancelling request and killing active process tree...".to_string();
     thread::spawn(move || {
         let _ = core_request(conn.port, &conn.token, "POST", "/cancel", "");
+    });
+}
+
+fn push_permissions(s: &State) {
+    let Some(conn) = s.conn.clone() else {
+        return;
+    };
+    let body = s.perms.to_json();
+    thread::spawn(move || {
+        let _ = core_request(conn.port, &conn.token, "POST", "/permissions", &body);
     });
 }
 
 fn save_settings(s: &mut State) {
     let base = s.base_url_input.text.trim().to_string();
     let model = s.model_input.text.trim().to_string();
+    let proj = s.project_input.text.trim().to_string();
     let new_key = s.api_key_input.text.trim().to_string();
-    // Wipe in-memory field immediately so secrets don't linger in UI state.
     s.api_key_input.replace_text("");
 
-    if let Err(e) = save_prefs(&base, &model) {
+    if let Err(e) = save_prefs(&base, &model, &proj) {
         s.settings_note = format!("Failed to save settings: {e}");
         return;
     }
@@ -759,27 +960,40 @@ fn save_settings(s: &mut State) {
 
     let (Some(conn), Some(waker)) = (s.conn.clone(), s.waker.clone()) else {
         s.has_key = key_to_send.as_deref().is_some_and(|k| !k.is_empty());
+        s.project_root = proj;
         s.settings_note = "Saved locally; will sync once bit_core is ready.".to_string();
         return;
     };
     let (tx, rx) = mpsc::channel::<CoreEvent>();
     s.rx = Some(rx);
+    let perms_json = s.perms.to_json();
     thread::spawn(move || {
-        let ev = match push_config_to_core(conn.port, &conn.token, &base, &model, key_to_send.as_deref()) {
-            Ok(hk) => CoreEvent::ConfigApplied {
-                has_key: hk,
-                note: if hk {
-                    "Saved. API key stored in Windows Credential Manager.".to_string()
-                } else {
-                    "Saved (no API key stored).".to_string()
-                },
-            },
-            Err(e) => CoreEvent::ConfigApplied {
-                has_key: false,
-                note: format!("Failed to apply config to bit_core: {e}"),
-            },
-        };
-        let _ = tx.send(ev);
+        let cfg_res = push_config_to_core(conn.port, &conn.token, &base, &model, key_to_send.as_deref());
+        let proj_res = push_project_to_core(conn.port, &conn.token, &proj);
+        let _ = core_request(conn.port, &conn.token, "POST", "/permissions", &perms_json);
+        match (cfg_res, proj_res) {
+            (Ok(hk), Ok(root)) => {
+                let _ = tx.send(CoreEvent::ProjectApplied {
+                    root: root.clone(),
+                    note: format!(
+                        "Saved. Key: {} · Project: {}",
+                        if hk { "WinCred" } else { "none" },
+                        if root.is_empty() { "(none)" } else { &root }
+                    ),
+                });
+                let _ = tx.send(CoreEvent::ConfigApplied {
+                    has_key: hk,
+                    note: format!(
+                        "Saved. Key: {} · Project: {}",
+                        if hk { "WinCred" } else { "none" },
+                        if root.is_empty() { "(none)" } else { &root }
+                    ),
+                });
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                let _ = tx.send(CoreEvent::ConfigApplied { has_key: false, note: format!("Sync error: {e}") });
+            }
+        }
         waker();
     });
 }
@@ -846,7 +1060,44 @@ fn sidebar_item(label: &str, active: bool, target: Tab) -> El {
         )
 }
 
+fn tool_row(m: &ChatMsg) -> El {
+    let status_color = match m.reason.as_str() {
+        "ok" => hex(SUCCESS, 1.0),
+        "running" => hex(ACCENT, 1.0),
+        _ => hex(DANGER, 1.0),
+    };
+    let label = if m.tool_name.is_empty() { "tool" } else { m.tool_name.as_str() };
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(7.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(hex(BG_SURFACE, 1.0))
+        .border(1.0, hex(BORDER_HAIR, 1.0))
+        .center_y()
+        .child(text("TOOL").font(TextStyle::new(10.0, 700.0)).color(hex(TEXT_MUTED, 1.0)))
+        .child(text(label).font(TextStyle::new(12.5, 600.0)).color(hex(TEXT_PRI, 1.0)))
+        .child(el().grow(1.0))
+        .child(
+            el().px(8.0)
+                .py(2.0)
+                .radius(6.0)
+                .fill(status_color.alpha(0.16))
+                .border(1.0, status_color.alpha(0.5))
+                .child(
+                    text(m.reason.to_ascii_uppercase())
+                        .font(TextStyle::new(10.0, 650.0))
+                        .color(status_color),
+                ),
+        )
+}
+
 fn msg_card(m: &ChatMsg) -> El {
+    if m.role == "tool_result" {
+        return tool_row(m);
+    }
     let is_user = m.role == "user";
     let card_fill = if is_user { hex(BG_SURFACE_ALT, 1.0) } else { hex(BG_SURFACE, 1.0) };
     let role_label = if is_user { "YOU" } else { "ASSISTANT" };
@@ -874,11 +1125,7 @@ fn msg_card(m: &ChatMsg) -> El {
         );
     }
 
-    let body_text = if m.text.is_empty() && !is_user {
-        "..."
-    } else {
-        m.text.as_str()
-    };
+    let body_text = if m.text.is_empty() && !is_user { "..." } else { m.text.as_str() };
 
     col()
         .w_full()
@@ -898,7 +1145,82 @@ fn msg_card(m: &ChatMsg) -> El {
         )
 }
 
+fn approval_card(a: &PendingApprovalUi) -> El {
+    col()
+        .key("approval-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(hex(BG_SURFACE_ALT, 1.0))
+        .border(1.0, hex(ACCENT, 0.65))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!("APPROVAL REQUIRED · {}", a.tool))
+                        .font(TextStyle::new(11.5, 700.0))
+                        .color(hex(ACCENT, 1.0)),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text("No reply = Deny")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(hex(TEXT_MUTED, 1.0)),
+                ),
+        )
+        .child(text(&a.summary).wrap().font(TextStyle::new(13.0, 600.0)).color(hex(TEXT_PRI, 1.0)))
+        .child(
+            el().w_full()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(hex(BG_BASE, 1.0))
+                .border(1.0, hex(BORDER_HAIR, 1.0))
+                .child(
+                    text(&a.detail)
+                        .w_full()
+                        .wrap()
+                        .font(TextStyle::new(12.0, 450.0))
+                        .color(hex(TEXT_SEC, 1.0)),
+                ),
+        )
+        .child(
+            row()
+                .gap(10.0)
+                .child(
+                    el().key("btn-approve")
+                        .role("button")
+                        .hit()
+                        .px(14.0)
+                        .py(7.0)
+                        .radius(8.0)
+                        .fill(hex(SUCCESS, 0.9))
+                        .on_press(|s: &mut State| respond_approval(s, true))
+                        .child(text("Approve").font(TextStyle::new(12.5, 650.0)).color(hex(ON_ACCENT, 1.0))),
+                )
+                .child(
+                    el().key("btn-deny")
+                        .role("button")
+                        .hit()
+                        .px(14.0)
+                        .py(7.0)
+                        .radius(8.0)
+                        .fill(hex(DANGER, 0.85))
+                        .on_press(|s: &mut State| respond_approval(s, false))
+                        .child(text("Deny").font(TextStyle::new(12.5, 650.0)).color(Color::WHITE)),
+                ),
+        )
+}
+
 fn chat_view(s: &State) -> El {
+    let proj_label = if s.project_root.is_empty() {
+        "No project folder set (Settings)"
+    } else {
+        s.project_root.as_str()
+    };
     let header = row()
         .w_full()
         .min_w(0.0)
@@ -910,15 +1232,11 @@ fn chat_view(s: &State) -> El {
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
+                .child(text("BIT · Chat").font(TextStyle::new(17.0, 650.0)).color(hex(TEXT_PRI, 1.0)))
                 .child(
-                    text("BIT · Chat")
-                        .font(TextStyle::new(17.0, 650.0))
-                        .color(hex(TEXT_PRI, 1.0)),
-                )
-                .child(
-                    text(&s.status)
+                    text(format!("{} · Project: {proj_label}", s.status))
                         .wrap()
-                        .font(TextStyle::new(12.0, 500.0))
+                        .font(TextStyle::new(11.5, 500.0))
                         .color(hex(TEXT_MUTED, 1.0)),
                 ),
         )
@@ -929,7 +1247,7 @@ fn chat_view(s: &State) -> El {
                 .fill(if s.is_streaming { hex(ACCENT, 0.2) } else { hex(SUCCESS, 0.16) })
                 .border(1.0, if s.is_streaming { hex(ACCENT, 0.55) } else { hex(SUCCESS, 0.5) })
                 .child(
-                    text(if s.is_streaming { "STREAMING" } else { "READY" })
+                    text(if s.is_streaming { "RUNNING" } else { "READY" })
                         .font(TextStyle::new(11.0, 650.0))
                         .color(if s.is_streaming { hex(ACCENT, 1.0) } else { hex(SUCCESS, 1.0) }),
                 ),
@@ -943,13 +1261,9 @@ fn chat_view(s: &State) -> El {
             .radius(12.0)
             .fill(hex(BG_SURFACE, 1.0))
             .border(1.0, hex(BORDER_HAIR, 1.0))
+            .child(text("No messages yet").font(TextStyle::new(14.5, 600.0)).color(hex(TEXT_PRI, 1.0)))
             .child(
-                text("No messages yet")
-                    .font(TextStyle::new(14.5, 600.0))
-                    .color(hex(TEXT_PRI, 1.0)),
-            )
-            .child(
-                text("Configure your OpenAI-compatible Base URL, Model, and API Key in Settings, then send a message.")
+                text("Configure your provider and Project Folder in Settings, then ask BIT to inspect, edit, or test your code.")
                     .wrap()
                     .font(type_::BODY)
                     .color(hex(TEXT_SEC, 1.0)),
@@ -1013,17 +1327,20 @@ fn chat_view(s: &State) -> El {
         .child(input_box)
         .child(action_btn);
 
-    col()
+    let mut page = col()
         .w_full()
         .h_full()
         .min_w(0.0)
         .pl(SIDEBAR_W + 24.0)
         .pr(24.0)
         .py(20.0)
-        .gap(14.0)
+        .gap(12.0)
         .child(header)
-        .child(history_scroll)
-        .child(composer_bar)
+        .child(history_scroll);
+    if let Some(a) = &s.pending_approval {
+        page = page.child(approval_card(a));
+    }
+    page.child(composer_bar)
 }
 
 fn settings_field(
@@ -1034,7 +1351,7 @@ fn settings_field(
     secure: bool,
     lens: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + 'static,
 ) -> El {
-    let mut input = text_input(edit, TextStyle::new(14.0, 450.0))
+    let mut input = text_input(edit, TextStyle::new(13.5, 450.0))
         .key(key)
         .label(label)
         .single_line()
@@ -1047,16 +1364,37 @@ fn settings_field(
     }
     col()
         .w_full()
-        .gap(6.0)
-        .child(text(label).font(TextStyle::new(12.5, 600.0)).color(hex(TEXT_SEC, 1.0)))
+        .gap(5.0)
+        .child(text(label).font(TextStyle::new(12.0, 600.0)).color(hex(TEXT_SEC, 1.0)))
         .child(
             el().w_full()
                 .px(12.0)
-                .py(10.0)
+                .py(8.0)
                 .radius(8.0)
                 .fill(hex(BG_SURFACE_ALT, 1.0))
                 .border(1.0, hex(BORDER_HAIR, 1.0))
                 .child(input),
+        )
+}
+
+fn perm_chip(label: &'static str, mode: PermMode, on_click: impl Fn(&mut State) + 'static) -> El {
+    let color = match mode {
+        PermMode::Allow => hex(SUCCESS, 1.0),
+        PermMode::Ask => hex(ACCENT, 1.0),
+        PermMode::Deny => hex(DANGER, 1.0),
+    };
+    el().role("button")
+        .hit()
+        .px(10.0)
+        .py(5.0)
+        .radius(8.0)
+        .fill(color.alpha(0.14))
+        .border(1.0, color.alpha(0.5))
+        .on_press(on_click)
+        .child(
+            text(format!("{label}: {}", mode.as_str()))
+                .font(TextStyle::new(11.5, 600.0))
+                .color(color),
         )
 }
 
@@ -1076,8 +1414,8 @@ fn settings_view(s: &State) -> El {
     let card = col()
         .w_full()
         .min_w(0.0)
-        .padding(20.0)
-        .gap(16.0)
+        .padding(18.0)
+        .gap(12.0)
         .radius(GLASS_RADIUS)
         .fill(hex(BG_SURFACE, 1.0))
         .border(1.0, hex(BORDER_HAIR, 1.0))
@@ -1086,38 +1424,28 @@ fn settings_view(s: &State) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    text("OpenAI-Compatible Provider")
-                        .grow(1.0)
-                        .font(TextStyle::new(16.0, 650.0))
-                        .color(hex(TEXT_PRI, 1.0)),
-                )
+                .child(text("Provider & Project").grow(1.0).font(TextStyle::new(15.5, 650.0)).color(hex(TEXT_PRI, 1.0)))
                 .child(key_badge),
         )
-        .child(settings_field(
-            "Base URL",
-            "https://api.openai.com/v1",
-            &s.base_url_input,
-            "settings-base-url",
-            false,
-            |s| &mut s.base_url_input,
-        ))
-        .child(settings_field(
-            "Model",
-            "gpt-4o-mini",
-            &s.model_input,
-            "settings-model",
-            false,
-            |s| &mut s.model_input,
-        ))
-        .child(settings_field(
-            "API Key (Windows Credential Manager)",
-            "Enter new key (leave blank to keep stored key)",
-            &s.api_key_input,
-            "settings-api-key",
-            true,
-            |s| &mut s.api_key_input,
-        ))
+        .child(settings_field("Project Folder (confined; blocks .., symlinks, junctions)", r"C:\path\to\project", &s.project_input, "settings-project", false, |s| &mut s.project_input))
+        .child(settings_field("Base URL", "https://api.openai.com/v1", &s.base_url_input, "settings-base-url", false, |s| &mut s.base_url_input))
+        .child(settings_field("Model", "gpt-4o-mini", &s.model_input, "settings-model", false, |s| &mut s.model_input))
+        .child(settings_field("API Key (Windows Credential Manager)", "Enter new key (blank keeps stored key)", &s.api_key_input, "settings-api-key", true, |s| &mut s.api_key_input))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("Tool Permissions (click to cycle allow / ask / deny)").font(TextStyle::new(12.0, 600.0)).color(hex(TEXT_SEC, 1.0)))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(perm_chip("list", s.perms.list, |s| { s.perms.list = s.perms.list.next(); push_permissions(s); }))
+                        .child(perm_chip("read", s.perms.read, |s| { s.perms.read = s.perms.read.next(); push_permissions(s); }))
+                        .child(perm_chip("search", s.perms.search, |s| { s.perms.search = s.perms.search.next(); push_permissions(s); }))
+                        .child(perm_chip("edit", s.perms.edit, |s| { s.perms.edit = s.perms.edit.next(); push_permissions(s); }))
+                        .child(perm_chip("run_command", s.perms.run_command, |s| { s.perms.run_command = s.perms.run_command.next(); push_permissions(s); })),
+                ),
+        )
         .child(
             row()
                 .gap(10.0)
@@ -1126,7 +1454,7 @@ fn settings_view(s: &State) -> El {
                         .role("button")
                         .hit()
                         .px(16.0)
-                        .py(9.0)
+                        .py(8.0)
                         .radius(8.0)
                         .fill(hex(ACCENT, 1.0))
                         .on_press(|s: &mut State| save_settings(s))
@@ -1136,8 +1464,8 @@ fn settings_view(s: &State) -> El {
                     el().key("btn-delete-key")
                         .role("button")
                         .hit()
-                        .px(16.0)
-                        .py(9.0)
+                        .px(14.0)
+                        .py(8.0)
                         .radius(8.0)
                         .fill(hex(BG_SURFACE_ALT, 1.0))
                         .border(1.0, hex(DANGER, 0.55))
@@ -1149,7 +1477,7 @@ fn settings_view(s: &State) -> El {
                         .role("button")
                         .hit()
                         .px(14.0)
-                        .py(9.0)
+                        .py(8.0)
                         .radius(8.0)
                         .fill(hex(BG_SURFACE_ALT, 1.0))
                         .border(1.0, hex(BORDER_HAIR, 1.0))
@@ -1161,12 +1489,7 @@ fn settings_view(s: &State) -> El {
                         ),
                 ),
         )
-        .child(
-            text(&s.settings_note)
-                .wrap()
-                .font(TextStyle::new(12.0, 500.0))
-                .color(hex(TEXT_SEC, 1.0)),
-        );
+        .child(text(&s.settings_note).wrap().font(TextStyle::new(12.0, 500.0)).color(hex(TEXT_SEC, 1.0)));
 
     col()
         .w_full()
@@ -1175,19 +1498,19 @@ fn settings_view(s: &State) -> El {
         .pl(SIDEBAR_W + 24.0)
         .pr(24.0)
         .py(20.0)
-        .gap(14.0)
+        .gap(12.0)
+        .scroll(ScrollSpec { stick_bottom: false })
         .child(text("Settings").font(TextStyle::new(17.0, 650.0)).color(hex(TEXT_PRI, 1.0)))
         .child(card)
         .child(
-            text("Note: Blood's pure-Blood TLS stack is TLS 1.3 only (pre-alpha, unaudited). Remote http:// is blocked; loopback http:// is allowed for local providers and automated tests.")
+            text("Note: Blood's pure-Blood TLS stack is TLS 1.3 only (pre-alpha, unaudited). Remote http:// is blocked; loopback http:// is allowed for local providers and tests. API keys are stripped from tool environments and scrubbed from output.")
                 .wrap()
-                .font(TextStyle::new(12.0, 450.0))
+                .font(TextStyle::new(11.5, 450.0))
                 .color(hex(TEXT_MUTED, 1.0)),
         )
 }
 
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
-    // High-contrast shapes behind the floating sidebar so blur is clearly visible.
     let accent_orb_1 = el()
         .pin(Some(-40.0), Some(30.0), None, None)
         .size(320.0, 320.0)
@@ -1306,7 +1629,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
                     .color(hex(TEXT_PRI, 1.0)),
                 )
                 .child(
-                    text("WinCred · Job Object · SSE")
+                    text("WinCred · Job Object · Tools")
                         .wrap()
                         .font(TextStyle::new(10.5, 400.0))
                         .color(hex(TEXT_SEC, 0.88)),
@@ -1325,7 +1648,11 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
 }
 
 fn any_input_focused(s: &State) -> bool {
-    s.composer.focused || s.base_url_input.focused || s.model_input.focused || s.api_key_input.focused
+    s.composer.focused
+        || s.base_url_input.focused
+        || s.model_input.focused
+        || s.api_key_input.focused
+        || s.project_input.focused
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
@@ -1347,35 +1674,18 @@ fn seed_snapshot(s: &mut State, glass: bool, tab: Tab) {
     s.tab = tab;
     s.port = Some(54999);
     s.has_key = true;
-    s.status = "Ready · 127.0.0.1:54999 · 4 messages loaded".to_string();
-    s.base_url_input = TextEdit::new("https://api.openai.com/v1");
-    s.model_input = TextEdit::new("gpt-4o-mini");
+    s.project_root = r"C:\throwaway\calc".to_string();
+    s.status = "Ready · 127.0.0.1:54999 · 3 messages loaded".to_string();
     s.messages = vec![
-        ChatMsg {
-            role: "user".into(),
-            text: "Remember code 7741.".into(),
-            incomplete: false,
-            reason: "done".into(),
-        },
-        ChatMsg {
-            role: "assistant".into(),
-            text: "Got it — I'll remember 7741.".into(),
-            incomplete: false,
-            reason: "done".into(),
-        },
-        ChatMsg {
-            role: "user".into(),
-            text: "Write a long poem about Windows 11.".into(),
-            incomplete: false,
-            reason: "done".into(),
-        },
-        ChatMsg {
-            role: "assistant".into(),
-            text: "Across the frosted glass of dawn,".into(),
-            incomplete: true,
-            reason: "cancelled".into(),
-        },
+        ChatMsg { role: "user".into(), text: "Fix the bug in calc.py and run tests.".into(), incomplete: false, reason: "done".into(), tool_name: String::new() },
+        ChatMsg { role: "tool_result".into(), text: String::new(), incomplete: false, reason: "ok".into(), tool_name: "read_file".into() },
     ];
+    s.pending_approval = Some(PendingApprovalUi {
+        id: "a1".into(),
+        tool: "edit_file".into(),
+        summary: "Edit file: calc.py".into(),
+        detail: "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n".into(),
+    });
 }
 
 fn main() {
@@ -1420,13 +1730,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_sessions_marks_incomplete_messages() {
-        let raw = r#"{"sessions":[{"id":"default","messages":[{"role":"user","text":"hi","status":"complete","reason":"done"},{"role":"assistant","text":"partial","status":"incomplete","reason":"interrupted"}]}]}"#;
+    fn parse_sessions_marks_incomplete_and_keeps_tool_results() {
+        let raw = r#"{"sessions":[{"id":"default","messages":[{"role":"user","text":"hi","status":"complete","reason":"done"},{"role":"tool_call","text":"read_file","status":"complete","reason":"called","tool_name":"read_file"},{"role":"tool_result","text":"ok","status":"complete","reason":"ok","tool_name":"read_file"},{"role":"assistant","text":"partial","status":"incomplete","reason":"interrupted"}]}]}"#;
         let msgs = parse_sessions(raw, "default");
-        assert_eq!(msgs.len(), 2);
-        assert!(!msgs[0].incomplete);
-        assert!(msgs[1].incomplete);
-        assert_eq!(msgs[1].reason, "interrupted");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1].role, "tool_result");
+        assert_eq!(msgs[1].tool_name, "read_file");
+        assert!(msgs[2].incomplete);
+    }
+
+    #[test]
+    fn default_permissions_allow_edit_and_ask_for_command() {
+        let p = PermsUi::default();
+        assert_eq!(p.run_command, PermMode::Ask);
+        assert_eq!(p.edit, PermMode::Allow);
+        assert_eq!(p.read, PermMode::Allow);
+        assert_eq!(p.list, PermMode::Allow);
+        assert_eq!(p.search, PermMode::Allow);
     }
 
     #[test]

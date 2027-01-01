@@ -1,0 +1,362 @@
+namespace bit_core
+
+pub const MAX_READ_BYTES: u64 = 131_072u64
+pub const MAX_SEARCH_HITS: u64 = 100u64
+pub const MAX_CMD_TIMEOUT_MS: u64 = 60_000u64
+pub const MAX_CMD_OUTPUT_BYTES: u64 = 65_536u64
+
+pub fn tool_list(project_root: str, rel_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = resolve_project_root(project_root)?
+    let target = resolve_confined(root, rel_path, true)?
+    let st = std.sys.Fs.lstat(target)?
+    if !(st.kind == .Dir) {
+        fail std.sys.io(std.sys.IoKind.NotDir, "not a directory")
+    }
+    let entries = std.sys.Fs.list(target)?
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let label = match e.kind {
+            .Dir => "${e.name}/"
+            .Symlink => "${e.name}@"
+            _ => e.name.clone()
+        }
+        names.push(label)
+    }
+    names.sort()
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(names[i])
+    }
+    out
+}
+
+pub fn tool_read(project_root: str, rel_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = resolve_project_root(project_root)?
+    let target = resolve_confined(root, rel_path, false)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, MAX_READ_BYTES)?
+    let text = match (try bytes.to_str()) {
+        .Ok(s) => s
+        .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, "file is not valid UTF-8")
+    }
+    if bytes.len() >= MAX_READ_BYTES {
+        text.push("\n[truncated at ${MAX_READ_BYTES} bytes]")
+    }
+    text
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == ".git" || low == "target" || low == "node_modules" || low == ".blood"
+}
+
+priv fn search_dir_rec(
+    root: str,
+    dir: str,
+    query: str,
+    mut hits: Vec<str>,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > 12u64 || hits.len() >= MAX_SEARCH_HITS {
+        return
+    }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => es
+        .Err(_) => return
+    }
+    let flavor = std.path.host_flavor()
+    for i in 0..entries.len() {
+        if hits.len() >= MAX_SEARCH_HITS {
+            return
+        }
+        let e = entries[i]
+        let child = std.path.join_in(flavor, dir, e.name)
+        // Never follow symlinks or junctions during recursive search.
+        if e.kind == .Symlink {
+            continue
+        }
+        let resolved = match (try resolve_confined(root, child, false)) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        if e.kind == .Dir {
+            if !should_skip_dir(e.name) {
+                search_dir_rec(root, resolved, query, mut hits, depth + 1u64)
+            }
+        } else if e.kind == .File {
+            let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(resolved, MAX_READ_BYTES)) {
+                .Ok(b) => b
+                .Err(_) => continue
+            }
+            let content = match (try bytes.to_str()) {
+                .Ok(s) => s
+                .Err(_) => continue
+            }
+            let rel = relative_display(root, resolved)
+            let lines = content.lines()
+            for li in 0..lines.len() {
+                if hits.len() >= MAX_SEARCH_HITS {
+                    return
+                }
+                if lines[li].contains(query) {
+                    hits.push("${rel}:${li + 1u64}: ${lines[li].trim()}")
+                }
+            }
+        }
+    }
+}
+
+pub fn tool_search(project_root: str, query: str, rel_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if query.is_empty() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "search query is empty")
+    }
+    let root = resolve_project_root(project_root)?
+    let target = resolve_confined(root, rel_path, true)?
+    let hits: Vec<str> = []
+    let st = std.sys.Fs.lstat(target)?
+    if st.kind == .Dir {
+        search_dir_rec(root, target, query, mut hits, 0u64)
+    } else if st.kind == .File {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, MAX_READ_BYTES)?
+        let content = match (try bytes.to_str()) {
+            .Ok(s) => s
+            .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, "file is not valid UTF-8")
+        }
+        let rel = relative_display(root, target)
+        let lines = content.lines()
+        for li in 0..lines.len() {
+            if hits.len() >= MAX_SEARCH_HITS {
+                break
+            }
+            if lines[li].contains(query) {
+                hits.push("${rel}:${li + 1u64}: ${lines[li].trim()}")
+            }
+        }
+    }
+    if hits.is_empty() {
+        return "(no matches)"
+    }
+    std.text.join(hits, "\n")
+}
+
+pub fn make_unified_diff(rel_path: str, old_text: str, new_text: str) -> str {
+    let old_lines = if old_text.is_empty() { [] } else { old_text.lines() }
+    let new_lines = if new_text.is_empty() { [] } else { new_text.lines() }
+    let out: str = "--- a/${rel_path}\n+++ b/${rel_path}\n"
+
+    let prefix: u64 = 0u64
+    loop {
+        if prefix >= old_lines.len() || prefix >= new_lines.len() {
+            break
+        }
+        if old_lines[prefix] != new_lines[prefix] {
+            break
+        }
+        prefix = prefix + 1u64
+    }
+    let old_end = old_lines.len()
+    let new_end = new_lines.len()
+    loop {
+        if old_end <= prefix || new_end <= prefix {
+            break
+        }
+        if old_lines[old_end - 1u64] != new_lines[new_end - 1u64] {
+            break
+        }
+        old_end = old_end - 1u64
+        new_end = new_end - 1u64
+    }
+
+    let ctx_start = if prefix > 2u64 { prefix - 2u64 } else { 0u64 }
+    let old_ctx_end = if old_end + 2u64 < old_lines.len() { old_end + 2u64 } else { old_lines.len() }
+    let new_ctx_end = if new_end + 2u64 < new_lines.len() { new_end + 2u64 } else { new_lines.len() }
+    let old_count = old_ctx_end - ctx_start
+    let new_count = new_ctx_end - ctx_start
+    out.push("@@ -${ctx_start + 1u64},${old_count} +${ctx_start + 1u64},${new_count} @@\n")
+
+    for i in ctx_start..prefix {
+        out.push(" ${old_lines[i]}\n")
+    }
+    for i in prefix..old_end {
+        out.push("-${old_lines[i]}\n")
+    }
+    for i in prefix..new_end {
+        out.push("+${new_lines[i]}\n")
+    }
+    for i in old_end..old_ctx_end {
+        out.push(" ${old_lines[i]}\n")
+    }
+    out
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    loop {
+        let found = match (try haystack.find_from(needle, pos)) {
+            .Ok(ix) => ix
+            .Err(_) => break
+        }
+        count = count + 1u64
+        pos = found + needle.len()
+    }
+    count
+}
+
+pub struct EditRequest {
+    pub project_root: str
+    pub rel_path: str
+    pub old_str: str
+    pub new_str: str
+}
+
+pub fn preview_edit(req: EditRequest) -> (str, str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = resolve_project_root(req.project_root)?
+    let target = resolve_confined(root, req.rel_path, false)?
+    let rel = relative_display(root, target)
+    let exists = (try std.sys.Fs.exists(target)).ok() ?? false
+    let old_text = if exists {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, MAX_READ_BYTES)?
+        match (try bytes.to_str()) {
+            .Ok(s) => s
+            .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, "file is not valid UTF-8")
+        }
+    } else {
+        ""
+    }
+    let new_text = if req.old_str.is_empty() {
+        if exists {
+            fail std.sys.io(std.sys.IoKind.Invalid, "old_str is required when editing an existing file")
+        }
+        req.new_str.clone()
+    } else {
+        if !exists {
+            fail std.sys.io(std.sys.IoKind.NotFound, "file does not exist")
+        }
+        let n = count_occurrences(old_text, req.old_str)
+        if n == 0u64 {
+            fail std.sys.io(std.sys.IoKind.NotFound, "old_str not found in file")
+        }
+        if n > 1u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "old_str matches multiple locations; provide more context")
+        }
+        old_text.replace(req.old_str, req.new_str)
+    }
+    let diff = make_unified_diff(rel, old_text, new_text)
+    (target, new_text, diff)
+}
+
+pub fn apply_edit(target: str, new_text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if target.contains("/") || target.contains("\\") {
+        let parent_opt: Option<str> = (try std.path.parent(target)).ok()
+        if parent_opt is .Some(parent) {
+            if !parent.is_empty() && !((try std.sys.Fs.exists(parent)).ok() ?? false) {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+        }
+    }
+    let bytes = std.bytes.of_str(new_text)
+    std.sys.Fs.write_atomic(target, bytes.view_of())?
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let out = s[0..cut].clone()
+    out.push("\n[truncated]")
+    out
+}
+
+priv fn sanitize_ps_script(cmd_str: str) -> str {
+    // Strip bearer token and common API-key/secret env vars before running user commands or children.
+    let preamble = r"Get-ChildItem Env: | Where-Object { $_.Name -match '^(BIT_CORE_TOKEN|.*API_KEY.*|.*SECRET.*|.*ACCESS_TOKEN.*)$' } | ForEach-Object { Remove-Item ('Env:' + $_.Name) -ErrorAction SilentlyContinue }; "
+    "${preamble}${cmd_str}"
+}
+
+pub fn tool_run_command(
+    project_root: str,
+    cmd_str: str,
+    cancel: std.tasks.CancelToken,
+    api_key: str,
+    core_token: str,
+    timeout_ms: u64,
+) -> (str, str, str, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let root = match (try resolve_project_root(project_root)) {
+        .Ok(r) => r
+        .Err(e) => return ("error", "", "project error: ${std.text.show(e)}", false)
+    }
+    if cmd_str.trim().is_empty() {
+        return ("error", "", "empty command", false)
+    }
+
+    let cmd = std.sys.command("powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, sanitize_ps_script(cmd_str))
+    std.sys.in_dir(mut cmd, root)
+    let effective_timeout = if timeout_ms > 0u64 { timeout_ms } else { MAX_CMD_TIMEOUT_MS }
+
+    // detached: false creates a Windows Job Object so abort() kills the command AND all children.
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c
+        .Err(e) => return ("error", "", "spawn failed: ${std.text.show(e)}", false)
+    }
+
+    let elapsed_ms: u64 = 0u64
+    let aborted_reason = ""
+    loop {
+        if cancel.is_cancelled() {
+            child.abort()
+            return ("cancelled", "", "command cancelled; process tree killed", true)
+        }
+        if elapsed_ms >= effective_timeout {
+            child.abort()
+            return ("timeout", "", "command timed out after ${effective_timeout} ms; process tree killed", true)
+        }
+        match (try child.wait_within(40_000_000u64)) {
+            .Ok(.Some(_exit)) => break
+            .Ok(.None) => {
+                elapsed_ms = elapsed_ms + 40u64
+            }
+            .Err(e) => {
+                aborted_reason = std.text.show(e)
+                break
+            }
+        }
+    }
+
+    if !aborted_reason.is_empty() {
+        child.abort()
+        return ("error", "", scrub_secrets(aborted_reason, api_key, core_token), false)
+    }
+
+    let out = match (try child.close()) {
+        .Ok(o) => o
+        .Err(e) => return ("error", "", "read output failed: ${std.text.show(e)}", false)
+    }
+    let status_str = match out.status {
+        .Code { code } => "exit $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "exit unknown"
+    }
+    let stdout_s = truncate_utf8(scrub_secrets(out.stdout, api_key, core_token), MAX_CMD_OUTPUT_BYTES)
+    let stderr_s = truncate_utf8(scrub_secrets(out.stderr, api_key, core_token), MAX_CMD_OUTPUT_BYTES)
+    (status_str, stdout_s, stderr_s, false)
+}

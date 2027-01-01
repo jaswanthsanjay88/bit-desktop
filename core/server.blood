@@ -8,6 +8,13 @@ pub const ROUTE_CONFIG_POST: u32 = 5u32
 pub const ROUTE_SESSIONS: u32 = 6u32
 pub const ROUTE_CHAT: u32 = 7u32
 pub const ROUTE_CANCEL: u32 = 8u32
+pub const ROUTE_PROJECT_GET: u32 = 9u32
+pub const ROUTE_PROJECT_POST: u32 = 10u32
+pub const ROUTE_PERMISSIONS_POST: u32 = 11u32
+pub const ROUTE_APPROVE_POST: u32 = 12u32
+
+pub const DEFAULT_MAX_STEPS: u64 = 10u64
+pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 60_000u64
 
 @derive(Copy, Eq)
 pub enum FlightKind {
@@ -24,12 +31,41 @@ pub struct FlightSlot {
     pub closed: bool
 }
 
+pub linear struct PendingApproval {
+    pub id: str
+    pub sink: std.sync.Sink<bool>
+}
+
+pub fn close_pending_approval(move p: PendingApproval) {
+    let PendingApproval { sink, .. } = move p
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
+pub fn resolve_pending_approval(move p: PendingApproval, allow: bool) {
+    let PendingApproval { sink, .. } = move p
+    match sink.try_send(allow) {
+        .Ok(()) => ()
+        .Err(.Full { .. }) => ()
+        .Err(.Closed { .. }) => ()
+    }
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+}
+
 pub struct CoreState {
     pub next_id: u64
+    pub next_approval_id: u64
     pub now_ms: u64
     pub slots: Vec<FlightSlot>
     pub provider: ProviderConfig
     pub store: SessionStore
+    pub project_root: str
+    pub perms: ToolPermissions
+    pub max_steps: u64
+    pub approval_timeout_ms: u64
+    pub cmd_timeout_ms: u64
+    pub pending_approvals: Vec<PendingApproval>
     pub active_cancel: Option<std.tasks.CancelSource>
     pub active_msg_id: str
 }
@@ -37,10 +73,17 @@ pub struct CoreState {
 pub fn CoreState.new(data_path: str) -> CoreState needs { std.sys.Fs } {
     CoreState {
         next_id: 1u64
+        next_approval_id: 1u64
         now_ms: 0u64
         slots: []
         provider: ProviderConfig.empty()
         store: SessionStore.load(data_path)
+        project_root: ""
+        perms: ToolPermissions.defaults()
+        max_steps: DEFAULT_MAX_STEPS
+        approval_timeout_ms: DEFAULT_APPROVAL_TIMEOUT_MS
+        cmd_timeout_ms: MAX_CMD_TIMEOUT_MS
+        pending_approvals: []
         active_cancel: .None
         active_msg_id: ""
     }
@@ -137,14 +180,6 @@ pub fn CoreState.step(mut st: CoreState, id: u64) -> (Option<str>, bool) {
     (.None, true)
 }
 
-pub fn CoreState.cancel_active(mut st: CoreState) -> bool {
-    if st.active_cancel is .Some(src) {
-        src.cancel()
-        return true
-    }
-    false
-}
-
 pub fn close_opt_cancel(move opt: Option<std.tasks.CancelSource>) {
     match move opt {
         .Some(src) => src.close()
@@ -158,19 +193,71 @@ pub fn CoreState.take_and_close_cancel(mut st: CoreState) {
     st.active_msg_id = ""
 }
 
-pub fn release_core_state(move state: std.sync.Shared<std.sync.Mutex<CoreState>>) {
-    std.sync.Shared.release_mutex_with(move state, { move st =>
-        let CoreState { active_cancel, .. } = move st
-        close_opt_cancel(move active_cancel)
+pub fn CoreState.deny_all_approvals(mut st: CoreState) {
+    let drained = std.mem.replace(mut st.pending_approvals, Vec.new_linear<PendingApproval>())
+    drained.drain_with({ move p => resolve_pending_approval(move p, false) })
+}
+
+pub fn CoreState.answer_approval(mut st: CoreState, target_id: str, allow: bool) -> bool {
+    let old = std.mem.replace(mut st.pending_approvals, Vec.new_linear<PendingApproval>())
+    let kept = Vec.new_linear<PendingApproval>()
+    let found = false
+    old.drain_with({ move p =>
+        if p.id == target_id && !found {
+            found = true
+            resolve_pending_approval(move p, allow)
+        } else {
+            kept.push_linear(move p)
+        }
     })
+    let leftover = std.mem.replace(mut st.pending_approvals, move kept)
+    leftover.drain_with({ move p => close_pending_approval(move p) })
+    found
+}
+
+pub fn CoreState.drop_pending_id(mut st: CoreState, target_id: str) {
+    let old = std.mem.replace(mut st.pending_approvals, Vec.new_linear<PendingApproval>())
+    let kept = Vec.new_linear<PendingApproval>()
+    old.drain_with({ move p =>
+        if p.id == target_id {
+            close_pending_approval(move p)
+        } else {
+            kept.push_linear(move p)
+        }
+    })
+    let leftover = std.mem.replace(mut st.pending_approvals, move kept)
+    leftover.drain_with({ move p => close_pending_approval(move p) })
+}
+
+pub fn CoreState.cancel_active(mut st: CoreState) -> bool {
+    st.deny_all_approvals()
+    if st.active_cancel is .Some(src) {
+        src.cancel()
+        return true
+    }
+    false
+}
+
+pub fn drop_core_state(move st: CoreState) {
+    let CoreState { pending_approvals, active_cancel, .. } = move st
+    pending_approvals.drain_with({ move p => close_pending_approval(move p) })
+    close_opt_cancel(move active_cancel)
+}
+
+pub fn release_core_state(move state: std.sync.Shared<std.sync.Mutex<CoreState>>) {
+    std.sync.Shared.release_mutex_with(move state, { move st => drop_core_state(move st) })
 }
 
 pub linear struct ChatJob {
     pub fid: u64
     pub sid: str
-    pub mid: str
     pub cfg: ProviderConfig
-    pub msgs_json: str
+    pub core_token: str
+    pub project_root: str
+    pub perms: ToolPermissions
+    pub max_steps: u64
+    pub approval_timeout_ms: u64
+    pub cmd_timeout_ms: u64
     pub cancel_src: std.tasks.CancelSource
 }
 
@@ -179,35 +266,310 @@ pub fn close_chat_job(move job: ChatJob) {
     cancel_src.close()
 }
 
+priv fn format_sse_json(json_body: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.sse_event(mut buf, "", "", json_body)
+    (try buf.to_str()).ok() ?? "data: ${json_body}\n\n"
+}
+
+priv fn format_sse_end(complete: bool, reason: str) -> str {
+    let st = if complete { "complete" } else { "incomplete" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.sse_event(mut buf, "", "", "{\"done\":true,\"status\":\"$st\",\"reason\":\"${escape_json(reason)}\"}")
+    http.sse_event(mut buf, "", "", "[DONE]")
+    (try buf.to_str()).ok() ?? "data: [DONE]\n\n"
+}
+
+priv fn wait_for_approval(
+    state: std.sync.Shared<std.sync.Mutex<CoreState>>,
+    handle: http.ServerHandle,
+    fid: u64,
+    tool_name: str,
+    summary: str,
+    detail: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> (bool, str) needs { std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<bool>(1u64)
+    let sink = ch.sink()
+    let aid = std.sync.Shared.with_mutex(state, { mut st =>
+        let id = "a${st.next_approval_id}"
+        st.next_approval_id = st.next_approval_id + 1u64
+        st.pending_approvals.push_linear(PendingApproval { id: id.clone(), sink: move sink })
+        let ev = "{\"type\":\"approval_required\",\"id\":\"$id\",\"tool\":\"${escape_json(tool_name)}\",\"summary\":\"${escape_json(summary)}\",\"detail\":\"${escape_json(detail)}\"}"
+        st.push_frame(fid, format_sse_json(ev), false)
+        id
+    })
+    handle.wake()
+
+    let elapsed_ms: u64 = 0u64
+    let allowed = false
+    let reason = "denied: no approval (timeout)"
+    loop {
+        if cancel.is_cancelled() {
+            allowed = false
+            reason = "cancelled"
+            break
+        }
+        if timeout_ms > 0u64 && elapsed_ms >= timeout_ms {
+            allowed = false
+            reason = "denied: no approval (timeout)"
+            break
+        }
+        match ch.recv_timeout(50_000_000u64) {
+            .Ok(v) => {
+                allowed = v
+                reason = if v { "approved" } else { "denied by user" }
+                break
+            }
+            .Err(.Timeout) => {
+                elapsed_ms = elapsed_ms + 50u64
+            }
+            .Err(.Closed) => {
+                allowed = false
+                reason = "denied: no approval"
+                break
+            }
+        }
+    }
+
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.drop_pending_id(aid)
+        let ev = "{\"type\":\"approval_resolved\",\"id\":\"$aid\",\"allow\":${if allowed { "true" } else { "false" }},\"reason\":\"${escape_json(reason)}\"}"
+        st.push_frame(fid, format_sse_json(ev), false)
+    })
+    handle.wake()
+    std.sync.Channel.close_drain(move ch, { move _v => () })
+    (allowed, reason)
+}
+
+priv fn execute_tool_call(
+    state: std.sync.Shared<std.sync.Mutex<CoreState>>,
+    handle: http.ServerHandle,
+    fid: u64,
+    tc: ToolCall,
+    project_root: str,
+    perms: ToolPermissions,
+    api_key: str,
+    core_token: str,
+    approval_timeout_ms: u64,
+    cmd_timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return ("cancelled", "cancelled")
+    }
+    let perm = perms.for_tool(tc.name)
+    if perm == .Deny {
+        return ("denied", "denied by permission policy for tool ${tc.name}")
+    }
+
+    if tc.name == "list_files" {
+        let path = json_str_field(tc.args_json, "path") ?? "."
+        if perm == .Ask {
+            let (ok, why) = wait_for_approval(state, handle, fid, tc.name, "List directory: $path", path, approval_timeout_ms, cancel)
+            if !ok { return ("denied", why) }
+        }
+        return match (try tool_list(project_root, path)) {
+            .Ok(out) => ("ok", scrub_secrets(out, api_key, core_token))
+            .Err(e) => ("error", "list_files failed: ${std.text.show(e)}")
+        }
+    }
+
+    if tc.name == "read_file" {
+        let path = json_str_field(tc.args_json, "path") ?? ""
+        if perm == .Ask {
+            let (ok, why) = wait_for_approval(state, handle, fid, tc.name, "Read file: $path", path, approval_timeout_ms, cancel)
+            if !ok { return ("denied", why) }
+        }
+        return match (try tool_read(project_root, path)) {
+            .Ok(out) => ("ok", scrub_secrets(out, api_key, core_token))
+            .Err(e) => ("error", "read_file failed: ${std.text.show(e)}")
+        }
+    }
+
+    if tc.name == "search_text" {
+        let query = json_str_field(tc.args_json, "query") ?? ""
+        let path = json_str_field(tc.args_json, "path") ?? "."
+        if perm == .Ask {
+            let (ok, why) = wait_for_approval(state, handle, fid, tc.name, "Search \"$query\" in $path", "query=$query\npath=$path", approval_timeout_ms, cancel)
+            if !ok { return ("denied", why) }
+        }
+        return match (try tool_search(project_root, query, path)) {
+            .Ok(out) => ("ok", scrub_secrets(out, api_key, core_token))
+            .Err(e) => ("error", "search_text failed: ${std.text.show(e)}")
+        }
+    }
+
+    if tc.name == "edit_file" {
+        let path = json_str_field(tc.args_json, "path") ?? ""
+        let old_str = json_str_field(tc.args_json, "old_str") ?? ""
+        let new_str = json_str_field(tc.args_json, "new_str") ?? ""
+        let (target, new_text, diff) = match (try preview_edit(EditRequest {
+            project_root: project_root.clone()
+            rel_path: path.clone()
+            old_str: old_str
+            new_str: new_str
+        })) {
+            .Ok(t) => t
+            .Err(e) => return ("error", "edit_file failed: ${std.text.show(e)}")
+        }
+        if perm == .Ask {
+            let (ok, why) = wait_for_approval(state, handle, fid, tc.name, "Edit file: $path", diff, approval_timeout_ms, cancel)
+            if !ok { return ("denied", why) }
+        }
+        return match (try apply_edit(target, new_text)) {
+            .Ok(()) => ("ok", scrub_secrets("Applied edit:\n$diff", api_key, core_token))
+            .Err(e) => ("error", "edit_file write failed: ${std.text.show(e)}")
+        }
+    }
+
+    if tc.name == "run_command" {
+        let cmd_str = json_str_field(tc.args_json, "command") ?? ""
+        if perm == .Ask {
+            let (ok, why) = wait_for_approval(state, handle, fid, tc.name, "Run PowerShell command", cmd_str, approval_timeout_ms, cancel)
+            if !ok { return ("denied", why) }
+        }
+        let (exit_s, out_s, err_s, killed) = tool_run_command(project_root, cmd_str, cancel, api_key, core_token, cmd_timeout_ms)
+        let combined = "status: $exit_s\nstdout:\n$out_s\nstderr:\n$err_s"
+        if killed {
+            return (exit_s, combined)
+        }
+        let status = if exit_s == "exit 0" { "ok" } else { exit_s }
+        return (status, combined)
+    }
+
+    ("error", "unknown tool: ${tc.name}")
+}
+
 pub fn run_chat_job(
     move job: ChatJob,
     state: std.sync.Shared<std.sync.Mutex<CoreState>>,
     handle: http.ServerHandle,
-) needs { std.sys.Fs, std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
-    let ChatJob { fid, sid, mid, cfg, msgs_json, cancel_src } = move job
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let ChatJob { fid, sid, cfg, core_token, project_root, perms, max_steps, approval_timeout_ms, cmd_timeout_ms, cancel_src } = move job
     let cancel_tok = cancel_src.token()
-    let (complete, reason) = stream_openai_chat(
-        cfg,
-        msgs_json,
-        cancel_tok,
-        { delta =>
+    let include_tools = !project_root.trim().is_empty()
+    let steps_limit = if max_steps > 0u64 { max_steps } else { DEFAULT_MAX_STEPS }
+    let final_complete = false
+    let final_reason = "done"
+
+    for step in 0..steps_limit {
+        if cancel_tok.is_cancelled() {
+            final_complete = false
+            final_reason = "cancelled"
+            break
+        }
+        let (mid, msgs_json) = std.sync.Shared.with_mutex(state, { mut st =>
+            let aid = (try st.store.append_assistant_start(sid, cfg.model)).ok() ?? "m0"
+            st.active_msg_id = aid.clone()
+            let hist = st.store.build_messages_json(sid)
+            (aid, hist)
+        })
+
+        let turn = stream_openai_turn(
+            cfg,
+            msgs_json,
+            include_tools,
+            cancel_tok,
+            { delta =>
+                std.sync.Shared.with_mutex(state, { mut st =>
+                    st.store.append_assistant_delta(sid, mid, delta) catch {
+                        err => std.sys.Stdio.eprintln("bit_core: delta persist failed: ${std.text.show(err)}")
+                    }
+                    st.push_frame(fid, format_sse_token(delta), false)
+                })
+                handle.wake()
+            }
+        )
+
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.store.append_assistant_end(sid, mid, turn.complete, turn.reason) catch {
+                err => std.sys.Stdio.eprintln("bit_core: end persist failed: ${std.text.show(err)}")
+            }
+        })
+
+        if !turn.complete {
+            final_complete = false
+            final_reason = turn.reason
+            break
+        }
+
+        if turn.tool_calls.is_empty() {
+            final_complete = true
+            final_reason = "done"
+            break
+        }
+
+        // Execute requested tool calls inside the project sandbox with approval checks.
+        let cancelled_during_tools = false
+        for ti in 0..turn.tool_calls.len() {
+            let tc = turn.tool_calls[ti]
+            let call_id = if tc.id.is_empty() { "call_${step}_${ti}" } else { tc.id.clone() }
             std.sync.Shared.with_mutex(state, { mut st =>
-                st.store.append_assistant_delta(sid, mid, delta) catch {
-                    err => std.sys.Stdio.eprintln("bit_core: delta persist failed: ${std.text.show(err)}")
+                let _ = st.store.append_tool_call(ToolCallRec {
+                    sid: sid.clone()
+                    call_id: call_id.clone()
+                    name: tc.name.clone()
+                    args_json: tc.args_json.clone()
+                }) catch {
+                    err => { std.sys.Stdio.eprintln("bit_core: tool_call persist failed: ${std.text.show(err)}"); "" }
                 }
-                st.push_frame(fid, format_sse_token(delta), false)
+                let ev = "{\"type\":\"tool_start\",\"call_id\":\"${escape_json(call_id)}\",\"name\":\"${escape_json(tc.name)}\",\"args\":\"${escape_json(tc.args_json)}\"}"
+                st.push_frame(fid, format_sse_json(ev), false)
             })
             handle.wake()
+
+            let (t_status, t_output) = execute_tool_call(
+                state,
+                handle,
+                fid,
+                ToolCall { id: call_id.clone(), name: tc.name.clone(), args_json: tc.args_json.clone() },
+                project_root,
+                perms,
+                cfg.api_key,
+                core_token,
+                approval_timeout_ms,
+                cmd_timeout_ms,
+                cancel_tok,
+            )
+
+            std.sync.Shared.with_mutex(state, { mut st =>
+                let _ = st.store.append_tool_result(ToolResultRec {
+                    sid: sid.clone()
+                    call_id: call_id.clone()
+                    name: tc.name.clone()
+                    status: t_status.clone()
+                    content: t_output.clone()
+                }) catch {
+                    err => { std.sys.Stdio.eprintln("bit_core: tool_result persist failed: ${std.text.show(err)}"); "" }
+                }
+                let ev = "{\"type\":\"tool_end\",\"call_id\":\"${escape_json(call_id)}\",\"name\":\"${escape_json(tc.name)}\",\"status\":\"${escape_json(t_status)}\",\"output\":\"${escape_json(t_output)}\"}"
+                st.push_frame(fid, format_sse_json(ev), false)
+            })
+            handle.wake()
+
+            if t_status == "cancelled" || cancel_tok.is_cancelled() {
+                cancelled_during_tools = true
+                final_complete = false
+                final_reason = "cancelled"
+                break
+            }
         }
-    )
+        if cancelled_during_tools {
+            break
+        }
+        if step + 1u64 >= steps_limit {
+            final_complete = false
+            final_reason = "max_steps_reached"
+            break
+        }
+    }
+
     std.sync.Shared.with_mutex(state, { mut st =>
-        st.store.append_assistant_end(sid, mid, complete, reason) catch {
-            err => std.sys.Stdio.eprintln("bit_core: end persist failed: ${std.text.show(err)}")
-        }
-        if st.active_msg_id == mid {
-            st.take_and_close_cancel()
-        }
-        st.push_frame(fid, format_sse_end(complete, reason), true)
+        st.deny_all_approvals()
+        st.take_and_close_cancel()
+        st.push_frame(fid, format_sse_end(final_complete, final_reason), true)
     })
     handle.wake()
     cancel_src.close()
@@ -262,14 +624,6 @@ priv fn unauthorized_reply() -> http.Response {
     json_reply(401u16, "{\"error\":\"unauthorized\"}")
 }
 
-priv fn format_sse_end(complete: bool, reason: str) -> str {
-    let st = if complete { "complete" } else { "incomplete" }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    http.sse_event(mut buf, "", "", "{\"done\":true,\"status\":\"$st\",\"reason\":\"${escape_json(reason)}\"}")
-    http.sse_event(mut buf, "", "", "[DONE]")
-    (try buf.to_str()).ok() ?? "data: [DONE]\n\n"
-}
-
 pub layer BitCoreTicker(
     state: std.sync.Shared<std.sync.Mutex<CoreState>>,
     handle: http.ServerHandle
@@ -298,6 +652,10 @@ pub layer BitCoreEx(
         b.add(http.Method.Get, "/sessions", ROUTE_SESSIONS)?
         b.add(http.Method.Post, "/chat", ROUTE_CHAT)?
         b.add(http.Method.Post, "/cancel", ROUTE_CANCEL)?
+        b.add(http.Method.Get, "/project", ROUTE_PROJECT_GET)?
+        b.add(http.Method.Post, "/project", ROUTE_PROJECT_POST)?
+        b.add(http.Method.Post, "/permissions", ROUTE_PERMISSIONS_POST)?
+        b.add(http.Method.Post, "/approve", ROUTE_APPROVE_POST)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -306,7 +664,7 @@ pub layer BitCoreEx(
             return .Reply(unauthorized_reply())
         }
         if meta.route_id == ROUTE_HEALTH {
-            return .Reply(json_reply(200u16, "{\"status\":\"ok\",\"version\":\"0.1.0\",\"blood\":\"0.0.28\",\"host\":\"127.0.0.1\",\"streaming\":\"incremental\"}"))
+            return .Reply(json_reply(200u16, "{\"status\":\"ok\",\"version\":\"0.2.0\",\"blood\":\"0.0.28\",\"host\":\"127.0.0.1\",\"streaming\":\"incremental\"}"))
         }
         if meta.route_id == ROUTE_CONFIG_GET {
             let body = std.sync.Shared.with_mutex(state, { st =>
@@ -320,13 +678,58 @@ pub layer BitCoreEx(
             let base_opt = json_str_field(raw, "base_url")
             let model_opt = json_str_field(raw, "model")
             let key_opt = json_str_field(raw, "api_key")
+            let steps_opt = json_u64_field(raw, "max_steps")
+            let approve_to = json_u64_field(raw, "approval_timeout_ms")
+            let cmd_to = json_u64_field(raw, "cmd_timeout_ms")
             std.sync.Shared.with_mutex(state, { mut st =>
                 if base_opt is .Some(b) { st.provider.base_url = b }
                 if model_opt is .Some(m) { st.provider.model = m }
                 if key_opt is .Some(k) { st.provider.api_key = k }
+                if steps_opt is .Some(n) { if n > 0u64 { st.max_steps = n } }
+                if approve_to is .Some(ms) { if ms > 0u64 { st.approval_timeout_ms = ms } }
+                if cmd_to is .Some(ms) { if ms > 0u64 { st.cmd_timeout_ms = ms } }
             })
             let has_key = std.sync.Shared.with_mutex(state, { st => !st.provider.api_key.is_empty() })
             return .Reply(json_reply(200u16, "{\"status\":\"ok\",\"has_key\":${if has_key { "true" } else { "false" }}}"))
+        }
+        if meta.route_id == ROUTE_PROJECT_GET {
+            let body = std.sync.Shared.with_mutex(state, { st =>
+                "{\"project_root\":\"${escape_json(st.project_root)}\",\"permissions\":${st.perms.to_json()},\"max_steps\":${st.max_steps}}"
+            })
+            return .Reply(json_reply(200u16, body))
+        }
+        if meta.route_id == ROUTE_PROJECT_POST {
+            let raw = req_body_str(req)
+            let p_raw = json_str_field(raw, "project_root") ?? ""
+            if p_raw.trim().is_empty() {
+                std.sync.Shared.with_mutex(state, { mut st => st.project_root = "" })
+                return .Reply(json_reply(200u16, "{\"status\":\"ok\",\"project_root\":\"\"}"))
+            }
+            let resolved = match (try resolve_project_root(p_raw)) {
+                .Ok(r) => r
+                .Err(e) => return .Reply(json_reply(400u16, "{\"error\":\"${escape_json(std.text.show(e))}\"}"))
+            }
+            std.sync.Shared.with_mutex(state, { mut st => st.project_root = resolved.clone() })
+            return .Reply(json_reply(200u16, "{\"status\":\"ok\",\"project_root\":\"${escape_json(resolved)}\"}"))
+        }
+        if meta.route_id == ROUTE_PERMISSIONS_POST {
+            let raw = req_body_str(req)
+            let body = std.sync.Shared.with_mutex(state, { mut st =>
+                if json_str_field(raw, "list") is .Some(v) { if perm_from_str(v) is .Some(p) { let _ = st.perms.set_tool("list", p) } }
+                if json_str_field(raw, "read") is .Some(v) { if perm_from_str(v) is .Some(p) { let _ = st.perms.set_tool("read", p) } }
+                if json_str_field(raw, "search") is .Some(v) { if perm_from_str(v) is .Some(p) { let _ = st.perms.set_tool("search", p) } }
+                if json_str_field(raw, "edit") is .Some(v) { if perm_from_str(v) is .Some(p) { let _ = st.perms.set_tool("edit", p) } }
+                if json_str_field(raw, "run_command") is .Some(v) { if perm_from_str(v) is .Some(p) { let _ = st.perms.set_tool("run_command", p) } }
+                "{\"status\":\"ok\",\"permissions\":${st.perms.to_json()}}"
+            })
+            return .Reply(json_reply(200u16, body))
+        }
+        if meta.route_id == ROUTE_APPROVE_POST {
+            let raw = req_body_str(req)
+            let aid = json_str_field(raw, "id") ?? ""
+            let allow = json_bool_field(raw, "allow") ?? false
+            let ok = std.sync.Shared.with_mutex(state, { mut st => st.answer_approval(aid, allow) })
+            return .Reply(json_reply(200u16, "{\"resolved\":${if ok { "true" } else { "false" }}}"))
         }
         if meta.route_id == ROUTE_SESSIONS {
             let body = std.sync.Shared.with_mutex(state, { st => st.store.to_sessions_json() })
@@ -354,7 +757,7 @@ pub layer BitCoreEx(
             let cancel_src = std.tasks.CancelSource.new()
             let cancel_store = cancel_src.share()
 
-            let (fid, mid, pcfg, msgs_json) = std.sync.Shared.with_mutex(state, { mut st =>
+            let (fid, pcfg, proj, perms, msteps, ato, cto) = std.sync.Shared.with_mutex(state, { mut st =>
                 let _ = st.cancel_active()
                 st.take_and_close_cancel()
                 let _ = st.store.append_user(sid, user_msg) catch {
@@ -363,26 +766,27 @@ pub layer BitCoreEx(
                         ""
                     }
                 }
-                let aid = (try st.store.append_assistant_start(sid, st.provider.model)).ok() ?? "m0"
                 let fid = st.open_flight(.Live)
                 let old_cancel = std.mem.replace(mut st.active_cancel, .Some(move cancel_store))
                 close_opt_cancel(move old_cancel)
-                st.active_msg_id = aid.clone()
                 let cfg = ProviderConfig {
                     base_url: st.provider.base_url.clone()
                     model: st.provider.model.clone()
                     api_key: st.provider.api_key.clone()
                 }
-                let hist = st.store.build_messages_json(sid)
-                (fid, aid, move cfg, hist)
+                (fid, move cfg, st.project_root.clone(), st.perms, st.max_steps, st.approval_timeout_ms, st.cmd_timeout_ms)
             })
 
             let job = ChatJob {
                 fid: fid
                 sid: sid.clone()
-                mid: mid.clone()
                 cfg: move pcfg
-                msgs_json: msgs_json
+                core_token: token.clone()
+                project_root: proj
+                perms: perms
+                max_steps: msteps
+                approval_timeout_ms: ato
+                cmd_timeout_ms: cto
                 cancel_src: move cancel_src
             }
             match job_tx.try_send(move job) {

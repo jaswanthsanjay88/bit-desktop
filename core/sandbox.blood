@@ -1,0 +1,175 @@
+namespace bit_core
+
+@derive(Copy, Eq)
+pub enum ToolPerm {
+    Allow
+    Ask
+    Deny
+}
+
+pub fn perm_to_str(p: ToolPerm) -> str {
+    match p {
+        .Allow => "allow"
+        .Ask => "ask"
+        .Deny => "deny"
+    }
+}
+
+pub fn perm_from_str(s: str) -> Option<ToolPerm> {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "allow" {
+        return .Some(.Allow)
+    }
+    if low == "ask" {
+        return .Some(.Ask)
+    }
+    if low == "deny" {
+        return .Some(.Deny)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct ToolPermissions {
+    pub list: ToolPerm
+    pub read: ToolPerm
+    pub search: ToolPerm
+    pub edit: ToolPerm
+    pub run_command: ToolPerm
+}
+
+pub fn ToolPermissions.defaults() -> ToolPermissions {
+    ToolPermissions {
+        list: .Allow
+        read: .Allow
+        search: .Allow
+        edit: .Allow
+        run_command: .Ask
+    }
+}
+
+pub fn ToolPermissions.for_tool(p: ToolPermissions, tool_name: str) -> ToolPerm {
+    match tool_name {
+        "list_files" | "list" => p.list
+        "read_file" | "read" => p.read
+        "search_text" | "search" => p.search
+        "edit_file" | "edit" => p.edit
+        "run_command" => p.run_command
+        _ => .Deny
+    }
+}
+
+pub fn ToolPermissions.set_tool(mut p: ToolPermissions, tool_name: str, perm: ToolPerm) -> bool {
+    match tool_name {
+        "list_files" | "list" => { p.list = perm; true }
+        "read_file" | "read" => { p.read = perm; true }
+        "search_text" | "search" => { p.search = perm; true }
+        "edit_file" | "edit" => { p.edit = perm; true }
+        "run_command" => { p.run_command = perm; true }
+        _ => false
+    }
+}
+
+pub fn ToolPermissions.to_json(p: ToolPermissions) -> str {
+    "{\"list\":\"${perm_to_str(p.list)}\",\"read\":\"${perm_to_str(p.read)}\",\"search\":\"${perm_to_str(p.search)}\",\"edit\":\"${perm_to_str(p.edit)}\",\"run_command\":\"${perm_to_str(p.run_command)}\"}"
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eq_paths(a: str, b: str, flavor: std.path.PathFlavor) -> bool {
+    let norm_a = std.path.trim_dir_in(flavor, a)
+    let norm_b = std.path.trim_dir_in(flavor, b)
+    match flavor {
+        .Windows => std.text.eq_ignore_ascii_case(norm_a, norm_b)
+        .Posix => norm_a == norm_b
+    }
+}
+
+pub fn is_same_or_under(target: str, root: str) -> bool {
+    let flavor = std.path.host_flavor()
+    if eq_paths(target, root, flavor) {
+        return true
+    }
+    std.path.is_under_in(flavor, target, root)
+}
+
+pub fn resolve_project_root(project_root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trimmed = project_root.trim()
+    if trimmed.is_empty() || has_nul(trimmed) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "no project folder configured for session")
+    }
+    let resolved = std.path.resolve(trimmed)?
+    if !((try std.sys.Fs.exists(resolved)).ok() ?? false) {
+        fail std.sys.io(std.sys.IoKind.NotFound, "project folder does not exist")
+    }
+    let st = std.sys.Fs.lstat(resolved)?
+    if !(st.kind == .Dir) {
+        fail std.sys.io(std.sys.IoKind.NotDir, "project folder is not a directory")
+    }
+    std.path.trim_dir_in(std.path.host_flavor(), resolved)
+}
+
+pub fn resolve_confined(project_root: str, raw_path: str, allow_root: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = resolve_project_root(project_root)?
+    let trimmed = raw_path.trim()
+    if has_nul(trimmed) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "path contains NUL byte")
+    }
+    if trimmed.starts_with("\\\\.\\") || trimmed.starts_with("\\\\?\\") {
+        fail std.sys.io(std.sys.IoKind.Denied, "device/verbatim paths are not allowed")
+    }
+    let flavor = std.path.host_flavor()
+    let candidate = if trimmed.is_empty() || trimmed == "." {
+        if !allow_root {
+            fail std.sys.io(std.sys.IoKind.Invalid, "path is empty")
+        }
+        root.clone()
+    } else if std.path.is_abs_in(flavor, trimmed) {
+        trimmed.clone()
+    } else {
+        std.path.join_in(flavor, root, trimmed)
+    }
+
+    // Resolve all .. segments, symbolic links, and Windows directory junctions.
+    let resolved = std.path.resolve(candidate)?
+    let clean = std.path.trim_dir_in(flavor, resolved)
+    if eq_paths(clean, root, flavor) {
+        if allow_root {
+            return clean
+        }
+        fail std.sys.io(std.sys.IoKind.Denied, "cannot target project root directly")
+    }
+    if !std.path.is_under_in(flavor, clean, root) {
+        fail std.sys.io(std.sys.IoKind.Denied, "path escapes project folder")
+    }
+    clean
+}
+
+pub fn relative_display(project_root: str, full_path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let r = std.path.trim_dir_in(flavor, project_root)
+    let p = std.path.trim_dir_in(flavor, full_path)
+    if eq_paths(p, r, flavor) {
+        return "."
+    }
+    let rel = std.path.relative_in(flavor, r, p)
+    if rel.is_empty() { p } else { rel }
+}
+
+pub fn scrub_secrets(text: str, api_key: str, core_token: str) -> str {
+    let out = text.clone()
+    if !api_key.is_empty() && api_key.len() >= 4u64 {
+        out = out.replace(api_key, "[REDACTED]")
+    }
+    if !core_token.is_empty() && core_token.len() >= 8u64 {
+        out = out.replace(core_token, "[REDACTED]")
+    }
+    out
+}
